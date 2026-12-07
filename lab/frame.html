@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>FrilDisk Partitioned Frame</title></head>
+<body>
+  <p id="frame-status">Partitioned frame loading...</p>
+  <script type="module">
+    const status = document.getElementById("frame-status");
+    try {
+      localStorage.setItem("frildisk_frame_marker", `origin=${location.origin}`);
+      const est = await navigator.storage.estimate();
+      status.textContent = `Frame origin=${location.origin} topLevel=${window.top === window} usage=${est.usage ?? "unknown"}`;
+    } catch (err) {
+      status.textContent = `Frame blocked: ${String(err)}`;
+    }
+  </script>
+</body>
+</html>

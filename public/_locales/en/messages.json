@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "FrilDisk – Browser Storage Manager",
+    "description": "Extension display name"
+  },
+  "extDescription": {
+    "message": "Discover, visualize, inspect, and safely manage browser website storage locally.",
+    "description": "Extension store description"
+  }
+}

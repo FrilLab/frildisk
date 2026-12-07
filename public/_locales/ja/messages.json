@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "FrilDisk – ブラウザストレージ管理",
+    "description": "Extension display name in Japanese"
+  },
+  "extDescription": {
+    "message": "ウェブサイトのブラウザストレージをローカルで発見・可視化・検査・安全に管理します。",
+    "description": "Extension store description in Japanese"
+  }
+}
