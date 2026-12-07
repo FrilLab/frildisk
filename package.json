@@ -1,6 +1,6 @@
 {
   "name": "frildisk",
-  "version": "0.1.0",
+  "version": "2.0.0-rc.1",
   "packageManager": "pnpm@12.21.0",
   "private": true,
   "license": "MIT",
@@ -14,6 +14,7 @@
     "typecheck": "wxt prepare && tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:browser": "node tests/e2e/chromium-extension.mjs",
     "lab": "node lab/server.mjs",
     "audit:security": "pnpm audit --audit-level high"
   },
@@ -21,6 +22,7 @@
     "@radix-ui/react-slot": "^1.2.3",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "fflate": "^0.8.3",
     "lucide-react": "1.87.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
@@ -37,6 +39,7 @@
     "@types/react": "^19.0.8",
     "@types/react-dom": "^19.0.3",
     "@wxt-dev/module-react": "^1.2.2",
+    "playwright-core": "^1.65.2",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }
