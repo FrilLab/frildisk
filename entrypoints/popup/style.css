@@ -1,7 +1,7 @@
-@import "tailwindcss";
+@import "../../ui/theme.css";
 
 body {
-  min-width: 300px;
-  margin: 0;
-  font-family: system-ui, sans-serif;
+  width: 380px;
+  min-height: 400px;
+  max-height: 600px;
 }

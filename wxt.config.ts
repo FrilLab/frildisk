@@ -5,10 +5,23 @@ export default defineConfig({
   modules: ["@wxt-dev/module-react"],
   vite: () => ({ plugins: [tailwindcss()] }),
   manifest: {
-    name: "FrilDisk – Browser Storage Manager",
+    name: "__MSG_extName__",
     short_name: "FrilDisk",
-    description: "Local-first browser storage management.",
-    permissions: ["storage", "activeTab", "scripting"],
+    description: "__MSG_extDescription__",
+    default_locale: "en",
+    version: "2.0.0",
+    version_name: "2.0.0-rc.1",
+    icons: {
+      16: "icons/icon-16.png",
+      32: "icons/icon-32.png",
+      48: "icons/icon-48.png",
+      128: "icons/icon-128.png",
+    },
+    permissions: ["storage", "activeTab", "scripting", "sidePanel"],
+    optional_permissions: ["alarms", "notifications", "downloads"],
     optional_host_permissions: ["http://*/*", "https://*/*"],
+    content_security_policy: {
+      extension_pages: "script-src 'self'; object-src 'none'",
+    },
   },
 });
