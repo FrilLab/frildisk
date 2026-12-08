@@ -7,8 +7,8 @@
 - `package.json` version: `2.0.0-rc.3`
 - Chrome MV3 `manifest.json`: `"version": "1.99.3"`, `"version_name": "2.0.0-rc.3"`
   - Uses numeric version `1.99.3` so future final production `2.0.0` Chrome Web Store submission is strictly increasing per Chrome Web Store version monotonicity rules.
-- Production ZIP: `.output/frildisk-2.0.0-rc.3-chrome.zip` (211.40 kB zipped / 706.23 kB unpacked, 27 files; also uploaded by GitHub Actions CI `verify` job as artifact `frildisk-chrome-mv3-zip`).
-- SHA-256 checksum (`.output/frildisk-2.0.0-rc.3-chrome.zip`): `85b6995a0aa755c6db6c24731e32de9ccfc973166d4dbdfea9981ee119f7c01b`
+- Production ZIP: `.output/frildisk-2.0.0-rc.3-chrome.zip` (211.41 kB zipped / 706.05 kB unpacked, 27 files; also uploaded by GitHub Actions CI `verify` job as artifact `frildisk-chrome-mv3-zip`).
+- SHA-256 checksum (`.output/frildisk-2.0.0-rc.3-chrome.zip`): `f658e8e61fb16a979c22100d1b0a214de659f638b4b3c2cf237063ce68eeb303`
 
 ## Merge Queue CodeQL Root Cause & Maintainer Ruleset Configuration
 

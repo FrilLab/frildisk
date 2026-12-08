@@ -136,7 +136,7 @@ export class StorageMutationCoordinator {
       };
     }
 
-    const token = `${holder}#${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const token = `${holder}#${crypto.randomUUID()}`;
     state.exportHolders.add(token);
     let released = false;
     return {

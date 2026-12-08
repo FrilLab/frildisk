@@ -217,7 +217,7 @@ export async function handleSnapshotsMessage(
       if (!lock.ok) {
         return fail(lock.error);
       }
-      const sessionId = `snap-stream-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const sessionId = `snap-stream-${crypto.randomUUID()}`;
       const abortController = new AbortController();
       const gen = streamSnapshotExport(ctx, verified, {
         kinds: request.kinds,

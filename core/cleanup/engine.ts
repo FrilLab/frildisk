@@ -99,7 +99,7 @@ export function buildCleanupPlan(params: {
   }
 
   return {
-    id: `plan-${now}-${Math.random().toString(36).slice(2, 8)}`,
+    id: `plan-${crypto.randomUUID()}`,
     createdAt: now,
     expiresAt: now + CLEANUP_PLAN_TTL_MS,
     origin: canonical,

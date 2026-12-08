@@ -178,7 +178,7 @@ export function buildRestorePlan(params: {
   }
 
   return {
-    id: `restore-${now}-${Math.random().toString(36).slice(2, 8)}`,
+    id: `restore-${crypto.randomUUID()}`,
     createdAt: now,
     expiresAt: now + RESTORE_PLAN_TTL_MS,
     snapshotId: params.manifest.id,

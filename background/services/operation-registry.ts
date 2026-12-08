@@ -142,7 +142,7 @@ export class OperationRegistry {
     const now = Date.now();
     const session: OpfsReadSession = {
       ...params,
-      id: `opfs-read-${now}-${Math.random().toString(36).slice(2, 8)}`,
+      id: `opfs-read-${crypto.randomUUID()}`,
       createdAt: now,
       expiresAt: now + SESSION_TTL_MS,
     };
@@ -181,7 +181,7 @@ export class OperationRegistry {
     }
     const now = Date.now();
     const session: ChunkedRestoreStagingSession = {
-      id: `stage-${now}-${Math.random().toString(36).slice(2, 8)}`,
+      id: `stage-${crypto.randomUUID()}`,
       origin: params.origin,
       context: params.context,
       partition: params.partition,

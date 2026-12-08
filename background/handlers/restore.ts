@@ -384,7 +384,7 @@ export async function handleRestoreMessage(
 
           let storeCommitted = 0;
           let storeFailed = 0;
-          const transferId = `idb-tx-${plan.id}-${Math.random().toString(36).slice(2, 7)}`;
+          const transferId = `idb-tx-${crypto.randomUUID()}`;
 
           for (let rIdx = 0; rIdx < decoded.records.length; rIdx += 1) {
             const rec = decoded.records[rIdx];
