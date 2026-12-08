@@ -12,6 +12,10 @@ FrilDisk is a local-first, privacy-focused Chrome extension that helps you disco
 
 > **Release status**: `v2.0.0-rc.3` (Hardened Release Candidate — pending final manual Chrome Web Store QA and maintainer release approval).
 
+## Planned product direction
+
+FrilDisk is evolving into a **Browser Storage Workbench** focused on storage editing, observation, data lifecycle analysis, and local development/testing. The Popup will become a launcher; the Side Panel will be page-contextual; independent database and testing tasks will use a Workspace tab. These are planned changes, not shipped RC.3 capabilities. See the [roadmap](docs/roadmap.md) and [live tracker #1](https://github.com/FrilLab/frildisk/issues/1).
+
 ## Features
 
 | Phase | Capabilities |
