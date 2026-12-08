@@ -3,28 +3,33 @@
 ## Trust Boundaries
 
 1. **Extension UI ↔ Background Service Worker**
-   - Every `chrome.runtime.onMessage` request passes through `validateRuntimeSender(sender, chrome.runtime.id)`.
-   - Messages from websites, content scripts, or other extensions are rejected (`INVALID_SENDER`).
-2. **Background Service Worker ↔ Target Web Document**
-   - No arbitrary string execution bridge (`eval`, `new Function`, or user-provided code) exists anywhere in FrilDisk.
-   - Only compiled, allowlisted, self-contained TypeScript functions in `core/storage/adapters/page-bridge.ts` are executed via `chrome.scripting.executeScript`.
-   - Every page-bridge function re-checks `window.location.origin === expectedOrigin` before any read or write.
-   - Every mutating function additionally checks `window.top === window` so ambiguous or third-party partitioned frames fail closed (`AMBIGUOUS_PARTITION`).
-3. **Protected Origin Core Policy**
-   - Protected origins are enforced inside `validateCleanupSafety()` and `entrypoints/background.ts` (for cleanup plans, OPFS/IDB/Cache/WebStorage deletions, restore overwrites, and storage rules) — never merely disabled in the UI.
-4. **Cleanup Plan Invalidation**
-   - Cleanup plans bind `origin`, `tabId`, `frameId`, `documentId`, and `partition`.
-   - Tab navigation (`chrome.tabs.onUpdated`), tab closure (`chrome.tabs.onRemoved`), permission removal (`chrome.permissions.onRemoved`), or adding the origin to Protected Origins automatically invalidates pending plans.
+   - Every `chrome.runtime.onMessage` request passes through `validateRuntimeSender(sender, chrome.runtime.id)` followed by runtime schema validation in `validateRuntimeRequest(rawMessage)` (`core/security/request-validator.ts`).
+   - Messages from websites, content scripts, other extensions, or malformed/unknown request payloads are rejected fail-closed (`INVALID_SENDER` / `MALFORMED_DATA`).
+2. **Unified Privileged Execution Boundary (`background/services/execution-context.ts`)**
+   - All scanning, inspection, export, cleanup, restore, and automation execution shares one `ExecutionContextService` with explicit operation classes: `read-only`, `export`, and `destructive`.
+   - Before injection, FrilDisk verifies live tab identity, canonical origin, host permission, incognito scope, partition state, and Protected Origin policy (for destructive classes).
+   - `chrome.scripting.executeScript` binds execution to `target: { tabId, documentIds: [documentId] }` when a `documentId` is available and never falls back to a different document after navigation or same-origin reload.
+   - Only compiled, allowlisted, self-contained TypeScript functions under `core/storage/adapters/` are injected. Every function re-checks `window.location.origin === expectedOrigin`, and every mutating function additionally enforces `window.top === window` (`AMBIGUOUS_PARTITION`).
+   - No `eval`, `new Function`, or arbitrary string execution bridge exists anywhere in FrilDisk.
+3. **Protected Origin Core Policy & Operation Lifecycle**
+   - Protected origins are enforced in `core/security/guard.ts`, `core/snapshot/restore.ts`, and `ExecutionContextService` — covering cleanup plans, OPFS/IDB/Cache/WebStorage mutations, **all** restore writes (`skip`, `rename`, and `replace`), and storage rules.
+   - Cleanup and restore plans carry unique IDs, TTL expiration (`15 minutes`), single-use consumption (`OperationRegistry`), and per-origin concurrency locks so duplicate clicks, retries, or concurrent requests cannot double-execute.
+   - Tab navigation/reload (`chrome.tabs.onUpdated`), tab closure (`chrome.tabs.onRemoved`), permission removal (`chrome.permissions.onRemoved`), and Protected Origin updates eagerly invalidate staged cleanup and restore plans.
+4. **Trusted Restore Lifecycle (`PREPARE_RESTORE_PLAN` → `EXECUTE_RESTORE_PLAN`)**
+   - Restore plans and verified payloads are owned by the background service worker, never trusted from UI-returned plan objects.
+   - Every staged payload's SHA-256 digest is verified against `manifest.json` during preparation and re-verified before write.
+   - Live conflict revalidation runs immediately before each OPFS, Web Storage, Cache Storage, and IndexedDB record write (checking live file/key existence, DB version, and `keyPath`), preserving files created between plan and execution under `skip`.
 5. **Untrusted Content Isolation**
-   - All inspected HTML, SVG, JavaScript, JSON, binary, SQLite, and AI model files are rendered as inert text/hex data via React text escaping — never injected as raw HTML (`dangerouslySetInnerHTML` is unused).
-   - Raster image previews (`.png`, `.jpg`, `.webp`, `.gif`) render via `<img>` with Blob URLs that are revoked immediately on unmount; `.svg` files are explicitly treated as inert source text so embedded `<script>` tags never execute (verified in Chromium E2E).
-   - SQLite inspection uses a pure-TypeScript B-tree parser on an immutable copy (`core/inspection/sqlite-reader.ts`), eliminating WASM attack surfaces, SQL injection, PRAGMA/extension execution, and `'wasm-unsafe-eval'` CSP relaxations.
+   - All inspected HTML, SVG, JavaScript, JSON, binary, SQLite, and AI model files render via React text escaping (`dangerouslySetInnerHTML` is unused in FrilDisk source).
+   - `.svg` files are forced to inert text previews so embedded `<script>` tags never execute (verified in Chromium E2E).
+   - SQLite inspection uses a pure-TypeScript B-tree parser on an immutable copy (`core/inspection/sqlite-reader.ts`), eliminating WASM attack surfaces, SQL execution, and `'wasm-unsafe-eval'` CSP relaxations.
 6. **Sensitive Data & Incognito Hygiene**
-   - Keys matching credential patterns (`token`, `auth`, `session`, `secret`, `password`, `jwt`, `bearer`, `api_key`, `cookie`, `csrf`) and sensitive HTTP headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`) are masked by default.
+   - Default Web Storage listings (`revealSensitive: false`) omit raw `value` over IPC for sensitive keys; raw values are fetched only on explicit user opt-in.
+   - Full Snapshots exclude sensitive Web Storage keys by default (`sensitive-excluded-by-default` in `omittedEntries`) unless the user explicitly enables `includeSensitive`.
    - Incognito tab measurements and cleanup logs are excluded from normal persisted IndexedDB history and skipped by passive scanning.
-7. **Snapshot Archive Security**
-   - Before inflating any imported ZIP, `inspectZipCentralDirectory()` validates central-directory metadata to block path traversal (`..`, absolute paths, backslashes, null bytes), duplicate paths, entry count floods (`>5,000`), single-entry limits (`>64 MiB`), total uncompressed limits (`>256 MiB`), and high compression ratios (`>100:1` ZIP bombs).
-   - Every restored file's SHA-256 hash is verified against `manifest.json` before restore planning.
+7. **Hardened Snapshot Archive Import**
+   - `inspectZipCentralDirectory()` validates both **Central Directory** headers and **Local File Headers** (detecting header/CD size and filename mismatches), blocks path traversal, case-colliding duplicate entries, entry-count floods (`>5,000`), single-entry limits (`>64 MiB`), total uncompressed limits (`>256 MiB`), and high compression ratios (`>100:1`).
+   - Async streaming decompression (`Unzip` + `AsyncUnzipInflate`) enforces live actual decompressed byte ceilings per entry and in total, even if headers lie about uncompressed sizes.
 
 ## Content Security Policy
 

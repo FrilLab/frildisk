@@ -9,8 +9,9 @@ export default defineConfig({
     short_name: "FrilDisk",
     description: "__MSG_extDescription__",
     default_locale: "en",
-    version: "2.0.0",
-    version_name: "2.0.0-rc.1",
+    // Numeric MV3 version stays below 2.0.0 so a future production CWS upload of 2.0.0 is strictly increasing.
+    version: "1.99.2",
+    version_name: "2.0.0-rc.2",
     icons: {
       16: "icons/icon-16.png",
       32: "icons/icon-32.png",

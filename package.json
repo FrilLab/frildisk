@@ -1,6 +1,6 @@
 {
   "name": "frildisk",
-  "version": "2.0.0-rc.1",
+  "version": "2.0.0-rc.2",
   "packageManager": "pnpm@12.21.0",
   "private": true,
   "license": "MIT",
@@ -16,7 +16,8 @@
     "test:watch": "vitest",
     "test:browser": "node tests/e2e/chromium-extension.mjs",
     "lab": "node lab/server.mjs",
-    "audit:security": "pnpm audit --audit-level high"
+    "audit:security": "pnpm audit --audit-level high",
+    "audit:arch": "node scripts/arch-audit.mjs"
   },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.1",

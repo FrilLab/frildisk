@@ -2,6 +2,30 @@
 
 All notable changes to FrilDisk are documented in this file.
 
+## 2.0.0-rc.2 (Release Candidate — Security, Data Integrity & Architecture Hardening)
+
+### P0 Security & Unified Privileged Execution Boundary
+- Added runtime request schema validation (`core/security/request-validator.ts`) covering every `FrilDiskRequest` message type at the MV3 service worker boundary.
+- Consolidated all page-context execution behind `background/services/execution-context.ts` (`ExecutionContextService`) with operation classes (`read-only`, `export`, `destructive`), `chrome.scripting.executeScript` `documentIds` pinning when available, fresh permission/protected-origin/partition checks, and operation concurrency locks (`background/services/operation-registry.ts`).
+- Replaced client-supplied restore plans with background-owned, expiring, single-use trusted restore plans (`PREPARE_RESTORE_PLAN` → `EXECUTE_RESTORE_PLAN`) with SHA-256 verification before write, live conflict revalidation across OPFS, Web Storage, Cache Storage, and record-level IndexedDB (plus DB version and `keyPath` validation), and consistent Protected Origin blocking for all writes.
+
+### P0 Snapshot Completeness, Real Streaming & Resource Safety
+- Removed 500-file OPFS and 100-record IndexedDB truncation caps with full paginated traversal; added full Cache Storage export and semantic restore for non-opaque entries.
+- Excluded sensitive Local/Session Storage keys from snapshots by default (`includeSensitive` opt-in), and added honest `completeness: "complete" | "partial"` plus structured `omittedEntries` and `counts` in `manifest.json`.
+- Implemented pure-TypeScript FIPS 180-4 incremental hashing (`core/security/sha256.ts`), true streaming ZIP output (`core/snapshot/zip-writer.ts`) with File System Access API sink support and bounded backpressure, and hardened async streaming ZIP import (`core/snapshot/archive.ts`) validating both Central Directory and Local File Headers plus live decompressed byte caps.
+- Verified bounded-memory streaming with automated tests at 32 MiB, 128 MiB, and >1 GiB (1,056 MiB incremental SHA-256).
+
+### P0 Rules Engine, Safe Cleanup & SQLite Hardening
+- Fixed Storage Rules Engine origin validation (rejects invalid patterns instead of falling back to `*`), disallowed wildcard `*` for `auto-cache-cleanup`, added independent per-origin deduplication (`lastDedupeByOrigin`), category-specific growth tracking, single-flight execution locks, honest `skipped-permission` reporting when notifications are ungranted, and reviewable pending plans in UI.
+- Hardened Safe Cleanup Engine with plan TTL expiration, single-use consumption, separated `estimatedUsageDeltaBytes`, `logicalRemovedBytes`, and `physicalDiskRecovery: "unknown"`, and honest `pending` / `pendingBrowserDeletion` reporting for blocked IndexedDB deletions.
+- Omitted raw sensitive Web Storage values over IPC unless explicitly revealed; added `WITHOUT ROWID`, virtual table, and overflow-page cycle detection to `core/inspection/sqlite-reader.ts`.
+
+### P0 Architecture Decomposition & Release Versioning
+- Decomposed oversized modules: `page-bridge.ts` (2,695 lines → deleted, split into 8 focused `core/storage/adapters/` modules), `entrypoints/background.ts` (1,688 → 99 lines), `ui/inspector/StorageInspectorApp.tsx` (1,927 → 230 lines + 6 feature panels), `entrypoints/dashboard/main.tsx` (1,054 → 7 lines + `ui/dashboard/`).
+- Added `pnpm audit:arch` (`scripts/arch-audit.mjs`) enforcing unidirectional layer dependencies, zero circular imports, and file-size budgets in CI.
+- Updated Chrome MV3 numeric manifest `version` to `1.99.2` with `version_name: "2.0.0-rc.2"` so future final `2.0.0` Chrome Web Store submission is strictly increasing.
+- Expanded automated verification to 40 Vitest tests (7 suites) and 20 real Chromium MV3 E2E tests (6 unmodified production-manifest + 14 localhost harness).
+
 ## 2.0.0-rc.1 (Release Candidate)
 
 ### Phase 0 — Foundation & Storage Core
