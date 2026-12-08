@@ -13,6 +13,17 @@ import { validateSnapshotManifest } from "./manifest";
 
 export const RESTORE_PLAN_TTL_MS = 5 * 60_000;
 
+/**
+ * Only OPFS files and Local/Session Storage keys have safe, well-defined collision-free
+ * rename semantics. IndexedDB records (schema keyPaths/indexes) and Cache Storage variants
+ * MUST NEVER silently treat `rename` as `replace`.
+ */
+export function supportsRenameConflictPolicy(kind: string): boolean {
+  return (
+    kind === "opfs" || kind === "local-storage" || kind === "session-storage"
+  );
+}
+
 function renameWithSuffix(path: string, kind: string): string {
   const suffix = `restored-${Date.now().toString(36)}`;
   if (kind === "opfs") {
@@ -106,6 +117,21 @@ export function buildRestorePlan(params: {
     validationErrors.push(
       "Target origin is protected. Remove protection in Settings before restoring data to this origin.",
     );
+  }
+
+  if (params.conflictPolicy === "rename") {
+    const unsupportedKinds = Array.from(
+      new Set(
+        params.manifest.entries
+          .filter((e) => !supportsRenameConflictPolicy(e.kind))
+          .map((e) => e.kind),
+      ),
+    );
+    if (unsupportedKinds.length > 0) {
+      validationErrors.push(
+        `Conflict policy 'rename' is not supported for ${unsupportedKinds.join(", ")} entries. Select 'skip' or 'replace' instead.`,
+      );
+    }
   }
 
   const items: RestorePlanItem[] = [];

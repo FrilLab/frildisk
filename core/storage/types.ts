@@ -355,6 +355,15 @@ export type OpfsEntry = Readonly<{
   mimeType: string | null;
 }>;
 
+export type OpfsTraversalResult = Readonly<{
+  entries: readonly OpfsEntry[];
+  complete: boolean;
+  nextOffset: number | null;
+  truncatedReason: "budget-exhausted" | "cancelled" | "directory-error" | null;
+  omittedEntries: readonly SnapshotOmittedEntry[];
+  totalVisited: number;
+}>;
+
 export type OpfsPreviewResult = Readonly<{
   path: string;
   bytes: number;
@@ -414,6 +423,14 @@ export type CacheEntryInfo = Readonly<{
   contentType: string | null;
   contentLength: number | null;
   headers: readonly { name: string; value: string; redacted: boolean }[];
+  entryIndex?: number;
+  vary?: string | null;
+  requestHeaders?: readonly {
+    name: string;
+    value: string;
+    redacted: boolean;
+  }[];
+  hasSensitiveQueryParams?: boolean;
 }>;
 
 export type WebStorageItem = Readonly<{
@@ -529,6 +546,11 @@ export type SnapshotOmittedEntry = Readonly<{
     | "opaque-response-unreadable"
     | "sensitive-excluded-by-default"
     | "unsupported-value"
+    | "unsupported-value-type"
+    | "vary-wildcard-unsupported"
+    | "vary-header-unreconstructable"
+    | "traversal-budget-exhausted"
+    | "file-changed-during-export"
     | "budget-exceeded"
     | "read-failed"
     | "locked-file"
@@ -632,8 +654,14 @@ export type RestoreResult = Readonly<{
   finishedAt: number;
   status: "completed" | "partial" | "failed" | "blocked";
   restoredCount: number;
+  restoredFiles?: number;
+  restoredRecords?: number;
+  restoredWebStorage?: number;
+  restoredCacheEntries?: number;
   skippedCount: number;
   failedCount: number;
+  unsupportedCount?: number;
+  partialStores?: readonly string[];
   errors: readonly StorageError[];
 }>;
 

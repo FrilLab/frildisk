@@ -1,357 +1,500 @@
+import { sha256HexSync } from "../security/sha256";
+import {
+  type BackupBinaryRef,
+  type BackupExternalBinary,
+  base64ToBytes,
+  bytesToBase64,
+  constructTypedArrayOrDataView,
+  DEFAULT_BACKUP_INLINE_BINARY_BYTES,
+  type EncodedValue,
+  malformedBackupError,
+  SC_TAG,
+  SUPPORTED_TYPED_ARRAY_CTORS,
+  type SupportedTypedArrayCtor,
+  validateBackupValueStrict,
+} from "./structured-clone-validate";
+
+export {
+  type BackupBinaryRef,
+  type BackupExternalBinary,
+  base64ToBytes,
+  bytesToBase64,
+  constructTypedArrayOrDataView,
+  DEFAULT_BACKUP_INLINE_BINARY_BYTES,
+  type EncodedValue,
+  extractInlineKeyPathValue,
+  idbKeysEqual,
+  SC_TAG,
+  SUPPORTED_TYPED_ARRAY_CTORS,
+  type SupportedTypedArrayCtor,
+  validateBackupValueStrict,
+} from "./structured-clone-validate";
+
+export type BackupEncodeResult =
+  | {
+      ok: true;
+      encoded: EncodedValue;
+      externalBinaries: BackupExternalBinary[];
+    }
+  | {
+      ok: false;
+      reason: "unsupported-value-type";
+      detail: string;
+    };
+
+function isPlainObject(val: object): boolean {
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
 /**
- * Structured-clone aware serialization for IndexedDB inspection and Snapshots.
- * Preserves Date, RegExp, Map, Set, BigInt, ArrayBuffer, TypedArrays, Blob,
- * undefined, NaN, Infinity, and circular references without assuming values
- * are plain JSON.
+ * Losslessly encode a structured-clone value for backup & restoration (v2 STRICT codec).
+ * - Preserves cyclic & shared references via deterministic object IDs (`ref`).
+ * - Encodes plain objects as `{ __frildisk_sc__: "object", id, entries }` so user keys
+ *   named `__frildisk_sc__` never collide with serializer tags.
+ * - Offloads binaries > `inlineBinaryLimit` into `externalBinaries` with SHA-256 digests.
+ * - Rejects unsupported host objects (never produces lossy preview stubs).
  */
-
-const TAG = "__frildisk_sc__";
-const MAX_INLINE_BINARY_BYTES = 1024 * 1024; // 1 MiB per single inline value during preview/snapshot
-
-export type EncodedValue =
-  | null
-  | boolean
-  | number
-  | string
-  | EncodedValue[]
-  | { [key: string]: EncodedValue };
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-export async function encodeStructuredValue(
+export async function encodeBackupValue(
   value: unknown,
-  options?: { maxBinaryBytes?: number; seen?: WeakSet<object>; depth?: number },
-): Promise<EncodedValue> {
-  const maxBinary = options?.maxBinaryBytes ?? MAX_INLINE_BINARY_BYTES;
-  const seen = options?.seen ?? new WeakSet<object>();
-  const depth = options?.depth ?? 0;
+  options?: {
+    inlineBinaryLimit?: number;
+    binaryIdPrefix?: string;
+  },
+): Promise<BackupEncodeResult> {
+  const inlineLimit =
+    options?.inlineBinaryLimit ?? DEFAULT_BACKUP_INLINE_BINARY_BYTES;
+  const prefix = options?.binaryIdPrefix ?? "bin";
+  const seen = new Map<object, number>();
+  let nextObjId = 1;
+  let nextBinIdx = 0;
+  const externalBinaries: BackupExternalBinary[] = [];
 
-  if (depth > 32) {
-    return { [TAG]: "truncated-depth" };
-  }
-
-  if (value === undefined) return { [TAG]: "undefined" };
-  if (value === null) return null;
-  if (typeof value === "boolean" || typeof value === "string") return value;
-  if (typeof value === "number") {
-    if (Number.isNaN(value)) return { [TAG]: "number", v: "NaN" };
-    if (value === Number.POSITIVE_INFINITY)
-      return { [TAG]: "number", v: "Infinity" };
-    if (value === Number.NEGATIVE_INFINITY)
-      return { [TAG]: "number", v: "-Infinity" };
-    if (Object.is(value, -0)) return { [TAG]: "number", v: "-0" };
-    return value;
-  }
-  if (typeof value === "bigint") {
-    return { [TAG]: "bigint", v: value.toString() };
-  }
-  if (typeof value !== "object") {
-    return { [TAG]: "unsupported", type: typeof value };
-  }
-
-  if (seen.has(value)) {
-    return { [TAG]: "circular" };
-  }
-  seen.add(value);
-
-  if (value instanceof Date) {
-    return { [TAG]: "date", v: value.getTime() };
-  }
-  if (value instanceof RegExp) {
-    return { [TAG]: "regexp", source: value.source, flags: value.flags };
-  }
-  if (value instanceof ArrayBuffer) {
-    const bytes = new Uint8Array(value);
-    if (bytes.byteLength > maxBinary) {
-      return {
-        [TAG]: "arraybuffer-truncated",
+  const emitBinary = (
+    id: number,
+    kind: BackupBinaryRef["kind"],
+    bytes: Uint8Array,
+    ctor?: SupportedTypedArrayCtor,
+    mimeType?: string,
+  ): EncodedValue => {
+    const sha256 = sha256HexSync(bytes);
+    if (bytes.byteLength > inlineLimit) {
+      const binaryId = `${prefix}-${nextBinIdx}`;
+      nextBinIdx += 1;
+      const ref: BackupBinaryRef = {
+        binaryId,
+        kind,
+        ...(ctor ? { ctor } : {}),
+        ...(mimeType !== undefined ? { mimeType } : {}),
         byteLength: bytes.byteLength,
-        previewBase64: bytesToBase64(
-          bytes.subarray(0, Math.min(256, bytes.byteLength)),
-        ),
+        sha256,
+      };
+      externalBinaries.push({ ref, bytes });
+      return {
+        [SC_TAG]: "binary-ref",
+        id,
+        binaryId,
+        kind,
+        ...(ctor ? { ctor } : {}),
+        ...(mimeType !== undefined ? { mimeType } : {}),
+        byteLength: bytes.byteLength,
+        sha256,
       };
     }
-    return {
-      [TAG]: "arraybuffer",
-      byteLength: bytes.byteLength,
-      base64: bytesToBase64(bytes),
-    };
-  }
-  if (ArrayBuffer.isView(value)) {
-    const bytes = new Uint8Array(
-      value.buffer,
-      value.byteOffset,
-      value.byteLength,
-    );
-    const ctor = value.constructor.name;
-    if (bytes.byteLength > maxBinary) {
+    if (kind === "arraybuffer") {
       return {
-        [TAG]: "typedarray-truncated",
+        [SC_TAG]: "arraybuffer",
+        id,
+        byteLength: bytes.byteLength,
+        sha256,
+        base64: bytesToBase64(bytes),
+      };
+    }
+    if (kind === "dataview") {
+      return {
+        [SC_TAG]: "dataview",
+        id,
+        byteLength: bytes.byteLength,
+        sha256,
+        base64: bytesToBase64(bytes),
+      };
+    }
+    if (kind === "typedarray" && ctor) {
+      return {
+        [SC_TAG]: "typedarray",
+        id,
         ctor,
         byteLength: bytes.byteLength,
-        previewBase64: bytesToBase64(
-          bytes.subarray(0, Math.min(256, bytes.byteLength)),
-        ),
+        sha256,
+        base64: bytesToBase64(bytes),
       };
     }
     return {
-      [TAG]: "typedarray",
-      ctor,
-      byteLength: bytes.byteLength,
+      [SC_TAG]: "blob",
+      id,
+      size: bytes.byteLength,
+      type: mimeType ?? "application/octet-stream",
+      sha256,
       base64: bytesToBase64(bytes),
     };
-  }
-  if (typeof Blob !== "undefined" && value instanceof Blob) {
-    const size = value.size;
-    const mime = value.type || "application/octet-stream";
-    if (size > maxBinary) {
-      const head = new Uint8Array(
-        await value.slice(0, Math.min(256, size)).arrayBuffer(),
-      );
-      return {
-        [TAG]: "blob-truncated",
-        size,
-        type: mime,
-        previewBase64: bytesToBase64(head),
-      };
+  };
+
+  const walk = async (val: unknown): Promise<EncodedValue> => {
+    if (val === undefined) return { [SC_TAG]: "undefined" };
+    if (val === null) return null;
+    if (typeof val === "boolean" || typeof val === "string") return val;
+    if (typeof val === "number") {
+      if (Number.isNaN(val)) return { [SC_TAG]: "number", v: "NaN" };
+      if (val === Number.POSITIVE_INFINITY)
+        return { [SC_TAG]: "number", v: "Infinity" };
+      if (val === Number.NEGATIVE_INFINITY)
+        return { [SC_TAG]: "number", v: "-Infinity" };
+      if (Object.is(val, -0)) return { [SC_TAG]: "number", v: "-0" };
+      return val;
     }
-    const buf = new Uint8Array(await value.arrayBuffer());
+    if (typeof val === "bigint") {
+      return { [SC_TAG]: "bigint", v: val.toString() };
+    }
+    if (typeof val !== "object") {
+      throw new Error(`Unsupported value type: ${typeof val}`);
+    }
+
+    const existingId = seen.get(val);
+    if (existingId !== undefined) {
+      return { [SC_TAG]: "ref", id: existingId };
+    }
+    const id = nextObjId;
+    nextObjId += 1;
+    seen.set(val, id);
+
+    if (val instanceof Date) {
+      return { [SC_TAG]: "date", id, v: val.getTime() };
+    }
+    if (val instanceof RegExp) {
+      return { [SC_TAG]: "regexp", id, source: val.source, flags: val.flags };
+    }
+    if (val instanceof ArrayBuffer) {
+      return emitBinary(id, "arraybuffer", new Uint8Array(val));
+    }
+    if (val instanceof DataView) {
+      const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      return emitBinary(id, "dataview", bytes);
+    }
+    if (ArrayBuffer.isView(val)) {
+      const ctorName = val.constructor.name;
+      if (
+        !SUPPORTED_TYPED_ARRAY_CTORS.has(ctorName as SupportedTypedArrayCtor)
+      ) {
+        throw new Error(`Unsupported ArrayBufferView constructor: ${ctorName}`);
+      }
+      const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      return emitBinary(
+        id,
+        "typedarray",
+        bytes,
+        ctorName as SupportedTypedArrayCtor,
+      );
+    }
+    if (typeof Blob !== "undefined" && val instanceof Blob) {
+      const buf = new Uint8Array(await val.arrayBuffer());
+      return emitBinary(
+        id,
+        "blob",
+        buf,
+        undefined,
+        val.type || "application/octet-stream",
+      );
+    }
+    if (val instanceof Map) {
+      const entries: [EncodedValue, EncodedValue][] = [];
+      for (const [k, v] of val.entries()) {
+        entries.push([await walk(k), await walk(v)]);
+      }
+      return { [SC_TAG]: "map", id, entries };
+    }
+    if (val instanceof Set) {
+      const values: EncodedValue[] = [];
+      for (const v of val.values()) {
+        values.push(await walk(v));
+      }
+      return { [SC_TAG]: "set", id, values };
+    }
+    if (Array.isArray(val)) {
+      const items: EncodedValue[] = [];
+      for (let i = 0; i < val.length; i += 1) {
+        items.push(await walk(val[i]));
+      }
+      return { [SC_TAG]: "array", id, items };
+    }
+    if (!isPlainObject(val)) {
+      const ctorName = val.constructor?.name ?? "UnknownObject";
+      throw new Error(`Unsupported non-plain object type: ${ctorName}`);
+    }
+
+    const entries: [string, EncodedValue][] = [];
+    for (const [k, v] of Object.entries(val)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") {
+        continue;
+      }
+      entries.push([k, await walk(v)]);
+    }
+    return { [SC_TAG]: "object", id, entries };
+  };
+
+  try {
+    const encoded = await walk(value);
+    return { ok: true, encoded, externalBinaries };
+  } catch (err) {
     return {
-      [TAG]: "blob",
-      size,
-      type: mime,
-      base64: bytesToBase64(buf),
+      ok: false,
+      reason: "unsupported-value-type",
+      detail: err instanceof Error ? err.message : String(err),
     };
   }
-  if (value instanceof Map) {
-    const entries: [EncodedValue, EncodedValue][] = [];
-    for (const [k, v] of value.entries()) {
-      entries.push([
-        await encodeStructuredValue(k, {
-          maxBinaryBytes: maxBinary,
-          seen,
-          depth: depth + 1,
-        }),
-        await encodeStructuredValue(v, {
-          maxBinaryBytes: maxBinary,
-          seen,
-          depth: depth + 1,
-        }),
-      ]);
-    }
-    return { [TAG]: "map", entries };
-  }
-  if (value instanceof Set) {
-    const values: EncodedValue[] = [];
-    for (const v of value.values()) {
-      values.push(
-        await encodeStructuredValue(v, {
-          maxBinaryBytes: maxBinary,
-          seen,
-          depth: depth + 1,
-        }),
-      );
-    }
-    return { [TAG]: "set", values };
-  }
-  if (Array.isArray(value)) {
-    const out: EncodedValue[] = [];
-    for (const item of value) {
-      out.push(
-        await encodeStructuredValue(item, {
-          maxBinaryBytes: maxBinary,
-          seen,
-          depth: depth + 1,
-        }),
-      );
-    }
-    return out;
-  }
-
-  const record: Record<string, EncodedValue> = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (k === "__proto__" || k === "constructor" || k === "prototype") {
-      continue;
-    }
-    record[k] = await encodeStructuredValue(v, {
-      maxBinaryBytes: maxBinary,
-      seen,
-      depth: depth + 1,
-    });
-  }
-  return record;
 }
 
-export function decodeStructuredValue(encoded: unknown): unknown {
-  if (encoded === null || typeof encoded !== "object") {
-    return encoded;
+/**
+ * Strictly decode a lossless backup value, resolving external `binary-ref` entries,
+ * verifying exact declared byteLength & SHA-256 digests, preserving cyclic & shared
+ * references, and rejecting ANY unknown serialization tags.
+ */
+export function decodeBackupValue(
+  encoded: unknown,
+  options?: {
+    resolveBinary?: (binaryId: string) => Uint8Array | undefined;
+  },
+): unknown {
+  const precheck = validateBackupValueStrict(encoded);
+  if (!precheck.ok) {
+    throw precheck.error;
   }
-  if (Array.isArray(encoded)) {
-    return encoded.map((item) => decodeStructuredValue(item));
-  }
-  const obj = encoded as Record<string, unknown>;
-  const tag = obj[TAG];
-  if (typeof tag === "string") {
-    switch (tag) {
-      case "undefined":
-        return undefined;
-      case "number": {
-        if (obj.v === "NaN") return Number.NaN;
-        if (obj.v === "Infinity") return Number.POSITIVE_INFINITY;
-        if (obj.v === "-Infinity") return Number.NEGATIVE_INFINITY;
-        if (obj.v === "-0") return -0;
-        return Number(obj.v);
+
+  const idMap = new Map<number, unknown>();
+  const register = (obj: Record<string, unknown>, instance: unknown): void => {
+    if (typeof obj.id === "number") {
+      idMap.set(obj.id, instance);
+    }
+  };
+
+  const verifyBinaryBytes = (
+    bytes: Uint8Array,
+    expectedLength: unknown,
+    expectedSha256: unknown,
+    label: string,
+  ): void => {
+    if (
+      typeof expectedLength === "number" &&
+      bytes.byteLength !== expectedLength
+    ) {
+      throw malformedBackupError(
+        `${label} byteLength mismatch: expected ${expectedLength}, got ${bytes.byteLength}.`,
+      );
+    }
+    if (typeof expectedSha256 === "string") {
+      const actual = sha256HexSync(bytes);
+      if (actual !== expectedSha256.toLowerCase()) {
+        throw malformedBackupError(`${label} SHA-256 mismatch.`);
       }
-      case "bigint":
-        return BigInt(String(obj.v));
-      case "date":
-        return new Date(Number(obj.v));
-      case "regexp":
-        return new RegExp(String(obj.source ?? ""), String(obj.flags ?? ""));
-      case "arraybuffer": {
-        const bytes = base64ToBytes(String(obj.base64 ?? ""));
-        return bytes.buffer.slice(
-          bytes.byteOffset,
-          bytes.byteOffset + bytes.byteLength,
-        );
-      }
-      case "typedarray": {
-        const bytes = base64ToBytes(String(obj.base64 ?? ""));
-        const ctor = String(obj.ctor ?? "Uint8Array");
-        const buf = bytes.buffer.slice(
-          bytes.byteOffset,
-          bytes.byteOffset + bytes.byteLength,
-        );
-        switch (ctor) {
-          case "Int8Array":
-            return new Int8Array(buf);
-          case "Uint8ClampedArray":
-            return new Uint8ClampedArray(buf);
-          case "Int16Array":
-            return new Int16Array(buf);
-          case "Uint16Array":
-            return new Uint16Array(buf);
-          case "Int32Array":
-            return new Int32Array(buf);
-          case "Uint32Array":
-            return new Uint32Array(buf);
-          case "Float32Array":
-            return new Float32Array(buf);
-          case "Float64Array":
-            return new Float64Array(buf);
-          default:
-            return new Uint8Array(buf);
+    }
+  };
+
+  const decode = (node: unknown): unknown => {
+    if (node === null || typeof node !== "object") {
+      return node;
+    }
+    if (Array.isArray(node)) {
+      return node.map((item) => decode(item));
+    }
+    const obj = node as Record<string, unknown>;
+    if (SC_TAG in obj) {
+      const tag = String(obj[SC_TAG]);
+      switch (tag) {
+        case "ref": {
+          const id = Number(obj.id);
+          if (!idMap.has(id)) {
+            throw malformedBackupError(`Unresolved graph reference id=${id}.`);
+          }
+          return idMap.get(id);
         }
-      }
-      case "blob": {
-        const bytes = base64ToBytes(String(obj.base64 ?? ""));
-        const buffer = bytes.buffer.slice(
-          bytes.byteOffset,
-          bytes.byteOffset + bytes.byteLength,
-        ) as ArrayBuffer;
-        return new Blob([buffer], {
-          type: String(obj.type ?? "application/octet-stream"),
-        });
-      }
-      case "map": {
-        const map = new Map();
-        const entries = Array.isArray(obj.entries) ? obj.entries : [];
-        for (const pair of entries) {
-          if (Array.isArray(pair) && pair.length === 2) {
-            map.set(
-              decodeStructuredValue(pair[0]),
-              decodeStructuredValue(pair[1]),
+        case "undefined":
+          return undefined;
+        case "number": {
+          if (obj.v === "NaN") return Number.NaN;
+          if (obj.v === "Infinity") return Number.POSITIVE_INFINITY;
+          if (obj.v === "-Infinity") return Number.NEGATIVE_INFINITY;
+          if (obj.v === "-0") return -0;
+          return Number(obj.v);
+        }
+        case "bigint":
+          return BigInt(String(obj.v));
+        case "date": {
+          const d = new Date(Number(obj.v));
+          register(obj, d);
+          return d;
+        }
+        case "regexp": {
+          const r = new RegExp(
+            String(obj.source ?? ""),
+            String(obj.flags ?? ""),
+          );
+          register(obj, r);
+          return r;
+        }
+        case "arraybuffer": {
+          const bytes = base64ToBytes(String(obj.base64));
+          verifyBinaryBytes(bytes, obj.byteLength, obj.sha256, "ArrayBuffer");
+          const buf = bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+          );
+          register(obj, buf);
+          return buf;
+        }
+        case "dataview": {
+          const bytes = base64ToBytes(String(obj.base64));
+          verifyBinaryBytes(bytes, obj.byteLength, obj.sha256, "DataView");
+          const dv = constructTypedArrayOrDataView(
+            "dataview",
+            undefined,
+            bytes,
+          );
+          register(obj, dv);
+          return dv;
+        }
+        case "typedarray": {
+          const bytes = base64ToBytes(String(obj.base64));
+          verifyBinaryBytes(
+            bytes,
+            obj.byteLength,
+            obj.sha256,
+            String(obj.ctor),
+          );
+          const ta = constructTypedArrayOrDataView(
+            "typedarray",
+            String(obj.ctor),
+            bytes,
+          );
+          register(obj, ta);
+          return ta;
+        }
+        case "blob": {
+          const bytes = base64ToBytes(String(obj.base64));
+          verifyBinaryBytes(bytes, obj.size, obj.sha256, "Blob");
+          const buf = bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+          ) as ArrayBuffer;
+          const b = new Blob([buf], {
+            type: String(obj.type ?? "application/octet-stream"),
+          });
+          register(obj, b);
+          return b;
+        }
+        case "binary-ref": {
+          const binaryId = String(obj.binaryId);
+          const bytes = options?.resolveBinary?.(binaryId);
+          if (!bytes) {
+            throw malformedBackupError(
+              `Missing external binary payload "${binaryId}".`,
             );
           }
+          verifyBinaryBytes(
+            bytes,
+            obj.byteLength,
+            obj.sha256,
+            `binary-ref(${binaryId})`,
+          );
+          const kind = String(obj.kind);
+          let instance: unknown;
+          if (kind === "arraybuffer") {
+            instance = bytes.buffer.slice(
+              bytes.byteOffset,
+              bytes.byteOffset + bytes.byteLength,
+            );
+          } else if (kind === "dataview") {
+            instance = constructTypedArrayOrDataView(
+              "dataview",
+              undefined,
+              bytes,
+            );
+          } else if (kind === "typedarray") {
+            instance = constructTypedArrayOrDataView(
+              "typedarray",
+              String(obj.ctor),
+              bytes,
+            );
+          } else if (kind === "blob") {
+            const buf = bytes.buffer.slice(
+              bytes.byteOffset,
+              bytes.byteOffset + bytes.byteLength,
+            ) as ArrayBuffer;
+            instance = new Blob([buf], {
+              type: String(obj.mimeType ?? "application/octet-stream"),
+            });
+          } else {
+            throw malformedBackupError(`Unknown binary-ref kind "${kind}".`);
+          }
+          register(obj, instance);
+          return instance;
         }
-        return map;
-      }
-      case "set": {
-        const set = new Set();
-        const values = Array.isArray(obj.values) ? obj.values : [];
-        for (const v of values) {
-          set.add(decodeStructuredValue(v));
+        case "map": {
+          const map = new Map();
+          register(obj, map);
+          for (const [k, v] of obj.entries as [unknown, unknown][]) {
+            map.set(decode(k), decode(v));
+          }
+          return map;
         }
-        return set;
+        case "set": {
+          const set = new Set();
+          register(obj, set);
+          for (const v of obj.values as unknown[]) {
+            set.add(decode(v));
+          }
+          return set;
+        }
+        case "array": {
+          const arr: unknown[] = [];
+          register(obj, arr);
+          for (const v of obj.items as unknown[]) {
+            arr.push(decode(v));
+          }
+          return arr;
+        }
+        case "object":
+        case "escaped-object": {
+          const out: Record<string, unknown> = {};
+          register(obj, out);
+          for (const [k, v] of obj.entries as [string, unknown][]) {
+            if (k === "__proto__" || k === "constructor" || k === "prototype") {
+              continue;
+            }
+            out[k] = decode(v);
+          }
+          return out;
+        }
+        default:
+          throw malformedBackupError(`Unsupported serialization tag "${tag}".`);
       }
-      default:
-        return encoded;
     }
-  }
 
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (k === "__proto__" || k === "constructor" || k === "prototype") {
-      continue;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") {
+        continue;
+      }
+      out[k] = decode(v);
     }
-    out[k] = decodeStructuredValue(v);
-  }
-  return out;
+    return out;
+  };
+
+  return decode(encoded);
 }
 
-/** Estimate logical byte size of a structured-clone value safely without crashing. */
-export function estimateStructuredValueBytes(
-  value: unknown,
-  seen = new WeakSet<object>(),
-  depth = 0,
-): number {
-  if (depth > 20 || value === null || value === undefined) return 0;
-  if (typeof value === "string") return value.length * 2;
-  if (typeof value === "number" || typeof value === "boolean") return 8;
-  if (typeof value === "bigint") return value.toString().length * 2;
-  if (typeof value !== "object") return 0;
-  if (seen.has(value)) return 0;
-  seen.add(value);
-
-  if (value instanceof ArrayBuffer) return value.byteLength;
-  if (ArrayBuffer.isView(value)) return value.byteLength;
-  if (typeof Blob !== "undefined" && value instanceof Blob) return value.size;
-  if (value instanceof Date) return 8;
-  if (value instanceof RegExp)
-    return (value.source.length + value.flags.length) * 2;
-  if (value instanceof Map) {
-    let total = 0;
-    for (const [k, v] of value.entries()) {
-      total +=
-        estimateStructuredValueBytes(k, seen, depth + 1) +
-        estimateStructuredValueBytes(v, seen, depth + 1);
-    }
-    return total;
-  }
-  if (value instanceof Set) {
-    let total = 0;
-    for (const v of value.values()) {
-      total += estimateStructuredValueBytes(v, seen, depth + 1);
-    }
-    return total;
-  }
-  if (Array.isArray(value)) {
-    let total = 0;
-    for (const item of value) {
-      total += estimateStructuredValueBytes(item, seen, depth + 1);
-    }
-    return total;
-  }
-  let total = 0;
-  for (const [k, v] of Object.entries(value)) {
-    total += k.length * 2 + estimateStructuredValueBytes(v, seen, depth + 1);
-  }
-  return total;
+/**
+ * Strict decode entry point shared with legacy callers; NEVER turns unknown tags
+ * into ordinary objects.
+ */
+export function decodeStructuredValue(encoded: unknown): unknown {
+  return decodeBackupValue(encoded);
 }

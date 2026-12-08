@@ -53,18 +53,23 @@ export function createSnapshotManifest(params: {
     skipped: omitted.filter(
       (o) =>
         o.reason === "sensitive-excluded-by-default" ||
-        o.reason === "budget-exceeded",
+        o.reason === "budget-exceeded" ||
+        o.reason === "traversal-budget-exhausted",
     ).length,
     failed: omitted.filter(
       (o) =>
         o.reason === "read-failed" ||
         o.reason === "locked-file" ||
-        o.reason === "aborted",
+        o.reason === "aborted" ||
+        o.reason === "file-changed-during-export",
     ).length,
     unsupported: omitted.filter(
       (o) =>
         o.reason === "opaque-response-unreadable" ||
-        o.reason === "unsupported-value",
+        o.reason === "unsupported-value" ||
+        o.reason === "unsupported-value-type" ||
+        o.reason === "vary-wildcard-unsupported" ||
+        o.reason === "vary-header-unreconstructable",
     ).length,
   };
 

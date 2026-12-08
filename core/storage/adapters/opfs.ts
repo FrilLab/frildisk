@@ -322,6 +322,8 @@ export async function pageOpfsReadChunk(
   filePath: string,
   offset: number,
   length: number,
+  expectedBytes?: number | null,
+  expectedLastModified?: number | null,
 ): Promise<PageOpResult<OpfsChunkResponse>> {
   try {
     if (window.location.origin !== expectedOrigin) {
@@ -357,6 +359,31 @@ export async function pageOpfsReadChunk(
     }
     const fh = await dir.getFileHandle(last);
     const file = await fh.getFile();
+    const liveLastModified = file.lastModified || null;
+
+    if (
+      expectedBytes !== undefined &&
+      expectedBytes !== null &&
+      file.size !== expectedBytes
+    ) {
+      return {
+        ok: false,
+        errorCode: "EXECUTION_FAILED",
+        errorMessage: `OPFS file "${filePath}" size changed during transfer (${expectedBytes} -> ${file.size}).`,
+      };
+    }
+    if (
+      expectedLastModified !== undefined &&
+      expectedLastModified !== null &&
+      liveLastModified !== null &&
+      liveLastModified !== expectedLastModified
+    ) {
+      return {
+        ok: false,
+        errorCode: "EXECUTION_FAILED",
+        errorMessage: `OPFS file "${filePath}" was modified during transfer.`,
+      };
+    }
 
     const safeOffset = Math.max(0, Math.min(offset, file.size));
     const safeLen = Math.min(Math.max(length, 1), 512 * 1024);
@@ -375,6 +402,7 @@ export async function pageOpfsReadChunk(
         path: filePath,
         offset: safeOffset,
         totalBytes: file.size,
+        lastModified: liveLastModified,
         base64: btoa(binary),
         done: end >= file.size,
       },

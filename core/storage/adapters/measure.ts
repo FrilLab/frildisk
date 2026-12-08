@@ -161,7 +161,7 @@ export async function pageMeasureStorage(
               break;
             }
             inspectedEntries += 1;
-            const res = await cache.match(req);
+            const res = await cache.match(req, { ignoreVary: false });
             if (!res) continue;
             if (res.type === "opaque" || res.type === "opaqueredirect") {
               cacheResult.hasOpaque = true;

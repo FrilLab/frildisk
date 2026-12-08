@@ -8,6 +8,10 @@ export const RESOURCE_LIMITS = {
   previewImageBytes: 2 * 1024 * 1024,
   messageChunkBytes: 256 * 1024,
   maxImportFileBytes: 256 * 1024 * 1024,
+  MAX_BLOB_FALLBACK_BYTES: 128 * 1024 * 1024,
+  MAX_RESTORE_STAGING_BYTES: 64 * 1024 * 1024,
+  MAX_ZIP_IMPORT_ENTRY_BYTES: 64 * 1024 * 1024,
+  MAX_ZIP_IMPORT_TOTAL_BYTES: 256 * 1024 * 1024,
 } as const;
 
 export const ARCHIVE_LIMITS = {
