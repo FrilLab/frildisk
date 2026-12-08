@@ -304,3 +304,24 @@ export function Modal({
     </div>
   );
 }
+
+const FRILDISK_LOGO_URL =
+  typeof chrome !== "undefined" && chrome.runtime?.getURL
+    ? chrome.runtime.getURL("frildisk.svg")
+    : "/frildisk.svg";
+
+export function FrilDiskWordmark({ className }: { className?: string }) {
+  return (
+    <span className="inline-flex items-center">
+      <img
+        src={FRILDISK_LOGO_URL}
+        alt=""
+        aria-hidden="true"
+        width={346}
+        height={100}
+        className={cn("h-5 w-auto shrink-0 select-none", className)}
+      />
+      <span className="sr-only">FrilDisk</span>
+    </span>
+  );
+}
