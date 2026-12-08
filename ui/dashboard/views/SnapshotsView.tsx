@@ -14,12 +14,13 @@ import {
   formatTimestamp,
   getMessages,
   getStorageKindLabel,
-} from "../../core/i18n";
+} from "../../../core/i18n";
 import {
-  createStreamingZipArchive,
-  importAndVerifySnapshotArchive,
-} from "../../core/snapshot/archive";
-import { diffSnapshots } from "../../core/snapshot/diff";
+  createChunkedBlobZipSink,
+  importAndVerifySnapshotFile,
+  streamZipToSink,
+} from "../../../core/snapshot/archive";
+import { diffSnapshots } from "../../../core/snapshot/diff";
 import type {
   ByteUnitSystem,
   CleanableStorageKind,
@@ -29,8 +30,11 @@ import type {
   RestoreResult,
   SnapshotDiff,
   SnapshotManifest,
-} from "../../core/storage/types";
-import { type OpenTabTarget, sendRequest } from "../../core/transport/protocol";
+} from "../../../core/storage/types";
+import {
+  type OpenTabTarget,
+  sendRequest,
+} from "../../../core/transport/protocol";
 import {
   Badge,
   Button,
@@ -38,7 +42,7 @@ import {
   ErrorAlert,
   InfoBanner,
   Select,
-} from "../../ui/components/primitives";
+} from "../../components/primitives";
 
 const SNAPSHOT_KINDS: CleanableStorageKind[] = [
   "opfs",
@@ -64,14 +68,7 @@ function bytesToB64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-function triggerBlobDownload(
-  filename: string,
-  bytes: Uint8Array,
-  mime: string,
-) {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const blob = new Blob([copy.buffer], { type: mime });
+function triggerBlobDownload(filename: string, blob: Blob) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -98,7 +95,10 @@ export function SnapshotsView({
     "opfs",
     "local-storage",
     "indexeddb",
+    "cache-storage",
   ]);
+  const [includeSensitive, setIncludeSensitive] = useState(false);
+  const [exportReqId, setExportReqId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -107,13 +107,14 @@ export function SnapshotsView({
   const [afterId, setAfterId] = useState("");
   const [diff, setDiff] = useState<SnapshotDiff | null>(null);
 
-  // Restore state
+  // Trusted Restore state (background-owned plan; changing tab/policy invalidates review!)
   const [importedArchive, setImportedArchive] = useState<{
     manifest: SnapshotManifest;
     payloads: Record<string, string>;
   } | null>(null);
   const [conflictPolicy, setConflictPolicy] =
     useState<RestoreConflictPolicy>("skip");
+  const [overwriteAck, setOverwriteAck] = useState(false);
   const [restorePlan, setRestorePlan] = useState<RestorePlan | null>(null);
   const [restoreResult, setRestoreResult] = useState<RestoreResult | null>(
     null,
@@ -133,7 +134,11 @@ export function SnapshotsView({
       openTabs.length > 0 &&
       !openTabs.some((x) => x.tabId === selectedTabId)
     ) {
-      setSelectedTabId(openTabs[0]!.tabId);
+      const first = openTabs[0];
+      if (first) {
+        setSelectedTabId(first.tabId);
+        setRestorePlan(null);
+      }
     }
   }, [openTabs, selectedTabId]);
 
@@ -156,15 +161,14 @@ export function SnapshotsView({
       kinds: selectedKinds,
     });
     setBusy(false);
-    if (!res.ok) {
-      setError(res.error.message);
-      return;
-    }
-    await refresh();
+    if (!res.ok) setError(res.error.message);
+    else await refresh();
   }
 
   async function handleExportFullZip() {
     if (!activeTab) return;
+    const reqId = `snap-exp-${Date.now()}`;
+    setExportReqId(reqId);
     setBusy(true);
     setError(null);
     try {
@@ -173,29 +177,29 @@ export function SnapshotsView({
         tabId: activeTab.tabId,
         origin: activeTab.origin,
         kinds: selectedKinds,
+        includeSensitive,
+        requestId: reqId,
       });
       if (!res.ok) throw new Error(res.error.message);
       const { manifest, filesBase64 } = res.data;
       const manifestBytes = new TextEncoder().encode(
         JSON.stringify(manifest, null, 2),
       );
-      const entries = [
-        { archivePath: "manifest.json", data: manifestBytes },
+      const fb = createChunkedBlobZipSink(256 * 1024 * 1024);
+      const streamEntries = [
+        { archivePath: "manifest.json", chunks: [manifestBytes] },
         ...Object.entries(filesBase64).map(([archivePath, b64]) => ({
           archivePath,
-          data: b64ToBytes(b64),
+          chunks: [b64ToBytes(b64)],
         })),
       ];
-      const zipBytes = await createStreamingZipArchive(entries);
-      triggerBlobDownload(
-        `frildisk-snapshot-${manifest.id}.zip`,
-        zipBytes,
-        "application/zip",
-      );
+      await streamZipToSink(streamEntries, fb.sink);
+      triggerBlobDownload(`frildisk-snapshot-${manifest.id}.zip`, fb.getBlob());
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setExportReqId(null);
       setBusy(false);
     }
   }
@@ -213,9 +217,9 @@ export function SnapshotsView({
     setError(null);
     setRestorePlan(null);
     setRestoreResult(null);
+    setOverwriteAck(false);
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const parsed = await importAndVerifySnapshotArchive(bytes);
+      const parsed = await importAndVerifySnapshotFile(file);
       const payloads: Record<string, string> = {};
       for (const [k, v] of parsed.files.entries()) {
         payloads[k] = bytesToB64(v);
@@ -234,12 +238,15 @@ export function SnapshotsView({
     if (!importedArchive || !activeTab) return;
     setBusy(true);
     setError(null);
+    setRestoreResult(null);
+    setOverwriteAck(false);
     const res = await sendRequest({
-      type: "PLAN_RESTORE",
+      type: "PREPARE_RESTORE_PLAN",
       tabId: activeTab.tabId,
       origin: activeTab.origin,
       manifest: importedArchive.manifest,
       conflictPolicy,
+      payloads: importedArchive.payloads,
     });
     setBusy(false);
     if (!res.ok) setError(res.error.message);
@@ -247,20 +254,21 @@ export function SnapshotsView({
   }
 
   async function handleExecuteRestore() {
-    if (!importedArchive || !activeTab || !restorePlan) return;
+    if (!restorePlan) return;
     setBusy(true);
     setError(null);
     const res = await sendRequest({
-      type: "EXECUTE_RESTORE",
-      tabId: activeTab.tabId,
-      origin: activeTab.origin,
-      plan: restorePlan,
-      payloads: importedArchive.payloads,
-      confirmed: true,
+      type: "EXECUTE_RESTORE_PLAN",
+      planId: restorePlan.id,
+      userConfirmed: true,
+      overwriteRiskAcknowledged: overwriteAck,
     });
     setBusy(false);
     if (!res.ok) setError(res.error.message);
-    else setRestoreResult(res.data);
+    else {
+      setRestoreResult(res.data);
+      setRestorePlan(null); // single-use consumed
+    }
   }
 
   return (
@@ -279,7 +287,10 @@ export function SnapshotsView({
           <Select
             aria-label="Snapshot target tab"
             value={selectedTabId}
-            onChange={(e) => setSelectedTabId(Number(e.target.value))}
+            onChange={(e) => {
+              setSelectedTabId(Number(e.target.value));
+              setRestorePlan(null); // Invalidate any previously reviewed restore plan
+            }}
           >
             {openTabs.length === 0 && <option value={0}>No open tabs</option>}
             {openTabs.map((tab) => (
@@ -306,6 +317,19 @@ export function SnapshotsView({
           ))}
         </div>
 
+        <label className="flex items-start gap-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-950 dark:bg-amber-950/40 dark:text-amber-100 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={includeSensitive}
+            onChange={(e) => setIncludeSensitive(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            <strong>Opt-in:</strong> Include detected sensitive keys/headers in
+            Full Snapshot (excluded by default; cookies are ALWAYS excluded).
+          </span>
+        </label>
+
         <div className="flex flex-wrap gap-2">
           <Button
             variant="secondary"
@@ -315,14 +339,28 @@ export function SnapshotsView({
             <Camera className="h-3.5 w-3.5" />
             {t.snapshotMetadataTitle}
           </Button>
-          <Button
-            variant="primary"
-            disabled={busy || !activeTab || selectedKinds.length === 0}
-            onClick={() => void handleExportFullZip()}
-          >
-            <Archive className="h-3.5 w-3.5" />
-            {busy ? "Working..." : t.snapshotFullTitle}
-          </Button>
+          {exportReqId ? (
+            <Button
+              variant="danger"
+              onClick={() =>
+                void sendRequest({
+                  type: "ABORT_OPERATION",
+                  requestId: exportReqId,
+                })
+              }
+            >
+              {t.actionCancel}
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              disabled={busy || !activeTab || selectedKinds.length === 0}
+              onClick={() => void handleExportFullZip()}
+            >
+              <Archive className="h-3.5 w-3.5" />
+              {busy ? "Working..." : t.snapshotFullTitle}
+            </Button>
+          )}
         </div>
       </Card>
 
@@ -341,9 +379,9 @@ export function SnapshotsView({
               <thead className="fd-surface-muted border-b text-[11px]">
                 <tr>
                   <th className="px-2.5 py-1.5">Origin</th>
-                  <th className="px-2.5 py-1.5">Mode</th>
+                  <th className="px-2.5 py-1.5">Mode &amp; Completeness</th>
                   <th className="px-2.5 py-1.5">Entries</th>
-                  <th className="px-2.5 py-1.5">Measured Size</th>
+                  <th className="px-2.5 py-1.5">Exported Size</th>
                   <th className="px-2.5 py-1.5">Captured</th>
                   <th className="px-2.5 py-1.5 text-right">Actions</th>
                 </tr>
@@ -352,16 +390,29 @@ export function SnapshotsView({
                 {snapshots.map((s) => (
                   <tr key={s.id}>
                     <td className="px-2.5 py-1.5 font-mono">{s.origin}</td>
-                    <td className="px-2.5 py-1.5">
+                    <td className="px-2.5 py-1.5 space-x-1">
                       <Badge variant={s.restorable ? "blue" : "neutral"}>
                         {s.mode === "full"
                           ? "Full (Restorable)"
                           : "Metadata Only"}
                       </Badge>
+                      <Badge
+                        variant={
+                          s.completeness === "partial" ? "yellow" : "green"
+                        }
+                      >
+                        {s.completeness === "partial"
+                          ? `Partial (${s.omittedEntries?.length ?? 0} omitted)`
+                          : "Complete"}
+                      </Badge>
                     </td>
                     <td className="px-2.5 py-1.5">{s.totalEntries}</td>
                     <td className="px-2.5 py-1.5 font-mono">
-                      {formatBytes(s.totalMeasuredBytes, unitSystem, locale)}
+                      {formatBytes(
+                        s.exportedBytes ?? s.totalMeasuredBytes,
+                        unitSystem,
+                        locale,
+                      )}
                     </td>
                     <td className="px-2.5 py-1.5 fd-text-muted">
                       {formatTimestamp(s.createdAt, locale)}
@@ -374,10 +425,9 @@ export function SnapshotsView({
                           onClick={() =>
                             triggerBlobDownload(
                               `${s.id}-manifest.json`,
-                              new TextEncoder().encode(
-                                JSON.stringify(s, null, 2),
-                              ),
-                              "application/json",
+                              new Blob([JSON.stringify(s, null, 2)], {
+                                type: "application/json",
+                              }),
                             )
                           }
                         >
@@ -500,7 +550,7 @@ export function SnapshotsView({
         )}
       </Card>
 
-      {/* Safe Selective Restore */}
+      {/* Trusted Selective Restore */}
       <Card className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -524,19 +574,25 @@ export function SnapshotsView({
         {importedArchive && (
           <div className="space-y-2.5 rounded-md border p-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span>
-                Verified Archive:{" "}
-                <strong>{importedArchive.manifest.origin}</strong> (
-                {importedArchive.manifest.totalEntries} entries, SHA-256
-                verified)
-              </span>
+              <div className="space-x-1.5">
+                <span>
+                  Verified Archive:{" "}
+                  <strong>{importedArchive.manifest.origin}</strong> (
+                  {importedArchive.manifest.totalEntries} entries, SHA-256
+                  verified)
+                </span>
+                {importedArchive.manifest.completeness === "partial" && (
+                  <Badge variant="yellow">Partial Snapshot</Badge>
+                )}
+              </div>
               <div className="flex items-center gap-2">
                 <Select
                   aria-label="Conflict policy"
                   value={conflictPolicy}
                   onChange={(e) => {
                     setConflictPolicy(e.target.value as RestoreConflictPolicy);
-                    setRestorePlan(null);
+                    setRestorePlan(null); // Invalidate prior dry-run plan!
+                    setOverwriteAck(false);
                   }}
                 >
                   <option value="skip">On Conflict: Skip</option>
@@ -563,7 +619,7 @@ export function SnapshotsView({
                 ) : (
                   <>
                     <div className="text-xs">
-                      Dry Run:{" "}
+                      Trusted Dry Run ({restorePlan.id}):{" "}
                       {
                         restorePlan.items.filter((i) => i.action !== "skip")
                           .length
@@ -579,15 +635,34 @@ export function SnapshotsView({
                         restorePlan.items.filter((i) => i.action === "skip")
                           .length
                       }{" "}
-                      skipped.
+                      skipped. Single-use plan bound to active document.
                     </div>
+                    {restorePlan.requiresOverwriteAcknowledgement && (
+                      <label className="flex items-start gap-2 rounded border border-amber-400 bg-amber-50 p-2 text-xs text-amber-950 dark:bg-amber-950/60 dark:text-amber-100">
+                        <input
+                          type="checkbox"
+                          checked={overwriteAck}
+                          onChange={(e) => setOverwriteAck(e.target.checked)}
+                          className="mt-0.5"
+                        />
+                        <span>
+                          I understand conflict policy &ldquo;Replace&rdquo;
+                          will overwrite existing entries on{" "}
+                          {restorePlan.targetOrigin} and cannot be rolled back.
+                        </span>
+                      </label>
+                    )}
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={busy}
+                      disabled={
+                        busy ||
+                        (restorePlan.requiresOverwriteAcknowledgement &&
+                          !overwriteAck)
+                      }
                       onClick={() => void handleExecuteRestore()}
                     >
-                      Confirm & Execute Restore
+                      Confirm &amp; Execute Restore
                     </Button>
                   </>
                 )}
@@ -601,6 +676,8 @@ export function SnapshotsView({
                   Restore {restoreResult.status}: {restoreResult.restoredCount}{" "}
                   restored, {restoreResult.skippedCount} skipped,{" "}
                   {restoreResult.failedCount} failed.
+                  {restoreResult.errors.length > 0 &&
+                    ` (${restoreResult.errors[0]?.message})`}
                 </span>
               </div>
             )}

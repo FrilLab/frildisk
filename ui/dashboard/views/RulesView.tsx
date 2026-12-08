@@ -1,15 +1,19 @@
 import { Bell, Play, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { createDefaultRule } from "../../core/automation/rules";
-import { formatBytes, formatTimestamp, getMessages } from "../../core/i18n";
+import {
+  createDefaultRule,
+  validateStorageRuleInput,
+} from "../../../core/automation/rules";
+import { formatBytes, formatTimestamp, getMessages } from "../../../core/i18n";
 import type {
   ByteUnitSystem,
+  CleanupPlan,
   LocaleCode,
   RuleExecutionRecord,
   StorageKind,
   StorageRule,
-} from "../../core/storage/types";
-import { sendRequest } from "../../core/transport/protocol";
+} from "../../../core/storage/types";
+import { sendRequest } from "../../../core/transport/protocol";
 import {
   Badge,
   Button,
@@ -19,19 +23,21 @@ import {
   Input,
   Select,
   Switch,
-} from "../../ui/components/primitives";
+} from "../../components/primitives";
 
 export function RulesView({
   locale,
   unitSystem,
   hasAlarms,
   hasNotifications,
+  pendingPlans,
   onPermissionsChanged,
 }: {
   locale: LocaleCode;
   unitSystem: ByteUnitSystem;
   hasAlarms: boolean;
   hasNotifications: boolean;
+  pendingPlans: readonly CleanupPlan[];
   onPermissionsChanged: () => void;
 }) {
   const t = getMessages(locale);
@@ -78,8 +84,7 @@ export function RulesView({
       setError("Threshold must be a positive number.");
       return;
     }
-    setError(null);
-    const rule = createDefaultRule({
+    const validation = validateStorageRuleInput({
       name,
       originPattern,
       category,
@@ -90,9 +95,33 @@ export function RulesView({
         category === "cache-storage" &&
         autoOptIn,
     });
-    const res = await sendRequest({ type: "SAVE_RULE", rule });
-    if (!res.ok) setError(res.error.message);
-    else await refresh();
+    if (!validation.valid) {
+      setError(validation.errors.join(" "));
+      return;
+    }
+    setError(null);
+    try {
+      const rule = createDefaultRule({
+        name,
+        originPattern,
+        category,
+        thresholdBytes: Math.round(mb * 1024 * 1024),
+        action,
+        autoCleanupOptIn:
+          action === "auto-cache-cleanup" &&
+          category === "cache-storage" &&
+          autoOptIn,
+      });
+      const res = await sendRequest({ type: "SAVE_RULE", rule });
+      if (!res.ok) setError(res.error.message);
+      else await refresh();
+    } catch (err) {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      setError(msg);
+    }
   }
 
   async function handleRunNow() {
@@ -100,8 +129,35 @@ export function RulesView({
     const res = await sendRequest({ type: "RUN_RULES_NOW" });
     setRunning(false);
     if (!res.ok) setError(res.error.message);
-    else await refresh();
+    else {
+      await refresh();
+      onPermissionsChanged();
+    }
   }
+
+  async function handleExecutePreparedPlan(plan: CleanupPlan) {
+    if (
+      !window.confirm(
+        `Execute prepared Cache Cleanup plan for ${plan.origin}? Cookies will be preserved.`,
+      )
+    ) {
+      return;
+    }
+    const res = await sendRequest({
+      type: "EXECUTE_CLEANUP_PLAN",
+      planId: plan.id,
+      userConfirmed: true,
+      riskAcknowledged: false,
+    });
+    if (!res.ok) setError(res.error.message);
+    else {
+      onPermissionsChanged();
+      await refresh();
+    }
+  }
+
+  const canSelectAutoCache =
+    category === "cache-storage" && originPattern.trim() !== "*";
 
   return (
     <div className="space-y-4">
@@ -110,10 +166,12 @@ export function RulesView({
       {(!hasAlarms || !hasNotifications) && (
         <Card className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs">
-            <strong>Optional Permissions for Scheduled Checks & Alerts:</strong>{" "}
+            <strong>
+              Optional Permissions for Scheduled Checks &amp; Alerts:
+            </strong>{" "}
             Grant <code>alarms</code> and <code>notifications</code> to enable
-            opportunistic background checks (closed sites are not guaranteed
-            fresh measurements).
+            opportunistic background checks (alerts are only reported delivered
+            when notification permission is granted).
           </div>
           <Button
             size="sm"
@@ -121,12 +179,49 @@ export function RulesView({
             onClick={() => void requestOptionalPerms()}
           >
             <Bell className="h-3.5 w-3.5" />
-            Enable Alarms & Notifications
+            Enable Alarms &amp; Notifications
           </Button>
         </Card>
       )}
 
       {error && <ErrorAlert message={error} onDismiss={() => setError(null)} />}
+
+      {/* Prepared Cleanup Plans Ready for Review */}
+      {pendingPlans.length > 0 && (
+        <Card className="space-y-2 border-amber-300">
+          <h3 className="text-xs font-semibold">
+            Prepared Cleanup Plans Ready for Review ({pendingPlans.length})
+          </h3>
+          <div className="divide-y rounded border">
+            {pendingPlans.map((plan) => (
+              <div
+                key={plan.id}
+                className="flex flex-wrap items-center justify-between gap-2 p-2.5 text-xs"
+              >
+                <div>
+                  <div className="font-mono font-semibold">{plan.origin}</div>
+                  <div className="text-[11px] fd-text-muted">
+                    {plan.mode} • Targets: {plan.targets.join(", ")} • Est.
+                    recoverable:{" "}
+                    {formatBytes(
+                      plan.estimatedRecoverableBytes,
+                      unitSystem,
+                      locale,
+                    )}
+                  </div>
+                </div>
+                <Button
+                  size="xs"
+                  variant="danger"
+                  onClick={() => void handleExecutePreparedPlan(plan)}
+                >
+                  Review &amp; Execute
+                </Button>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
 
       {/* Create Rule */}
       <Card className="space-y-3">
@@ -152,7 +247,14 @@ export function RulesView({
           <Input
             placeholder="* or https://example.com"
             value={originPattern}
-            onChange={(e) => setOriginPattern(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              setOriginPattern(v);
+              if (v.trim() === "*" && action === "auto-cache-cleanup") {
+                setAction("notify");
+                setAutoOptIn(false);
+              }
+            }}
           />
           <Select
             aria-label="Rule category"
@@ -186,15 +288,15 @@ export function RulesView({
           >
             <option value="notify">Notify (Default)</option>
             <option value="prepare-plan">Prepare Cleanup Plan</option>
-            {category === "cache-storage" && (
+            {canSelectAutoCache && (
               <option value="auto-cache-cleanup">
-                Auto Cache Cleanup (Opt-In Only)
+                Auto Cache Cleanup (Exact Origin Opt-In)
               </option>
             )}
           </Select>
         </div>
 
-        {action === "auto-cache-cleanup" && category === "cache-storage" && (
+        {action === "auto-cache-cleanup" && canSelectAutoCache && (
           <label className="flex items-center gap-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-950 dark:bg-amber-950/50 dark:text-amber-100">
             <input
               type="checkbox"
@@ -203,8 +305,9 @@ export function RulesView({
             />
             <span>
               I explicitly authorize automatic document-scoped Cache Storage
-              cleanup for non-protected origins when this threshold is exceeded
-              (cookies and user data stores are never deleted).
+              cleanup for exact origin <code>{originPattern}</code> when this
+              threshold is exceeded (wildcard is forbidden; cookies and user
+              data stores are never deleted).
             </span>
           </label>
         )}

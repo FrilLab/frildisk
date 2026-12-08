@@ -81,12 +81,20 @@ export function SqlitePanel({
         setDbInstance(db);
         setSummary(sum);
         const firstTable =
-          sum.tables.find((t) => t.type === "table")?.name ?? "";
+          sum.tables.find((t) => t.type === "table" && !t.unsupportedReason)
+            ?.name ??
+          sum.tables.find((t) => t.type === "table")?.name ??
+          "";
         setSelectedTable(firstTable);
         setOffset(0);
         setSearch("");
         if (firstTable) {
-          setPage(db.readTableRows(firstTable, { offset: 0, limit: 50 }));
+          const tblMeta = sum.tables.find((t) => t.name === firstTable);
+          if (tblMeta?.unsupportedReason) {
+            setError(tblMeta.unsupportedReason);
+          } else {
+            setPage(db.readTableRows(firstTable, { offset: 0, limit: 50 }));
+          }
         }
       } catch (err) {
         const msg =
@@ -122,7 +130,12 @@ export function SqlitePanel({
       );
       setOffset(nextOffset);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setPage(null);
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      setError(msg);
     }
   }
 
@@ -205,7 +218,9 @@ export function SqlitePanel({
                     {tbl.name}
                   </span>
                   <span className="text-[10px] opacity-80">
-                    {tbl.columns.length} cols
+                    {tbl.withoutRowId
+                      ? "WITHOUT ROWID"
+                      : `${tbl.columns.length} cols`}
                   </span>
                 </button>
               ))}
