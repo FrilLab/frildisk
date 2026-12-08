@@ -204,6 +204,7 @@ describe("snapshots, archive security, diff and selective restore", () => {
           path: "a.txt",
           bytes: 50,
           archivePath: "opfs/a.txt",
+          sha256: "a".repeat(64),
         },
       ],
       extensionVersion: "2.0.0-rc.1",

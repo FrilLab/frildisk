@@ -179,7 +179,7 @@ describe("structured clone encoding, duplicates, rules, history & i18n", () => {
 
     const safeCacheRule = createDefaultRule({
       name: "Opt-in Cache Rule",
-      originPattern: "*",
+      originPattern: "http://localhost:4173",
       category: "cache-storage",
       thresholdBytes: 100_000,
       action: "auto-cache-cleanup",
