@@ -24,10 +24,8 @@ import {
   MemoryFrilDiskStore,
   selectHistoryIdsToPrune,
 } from "../core/persistence/db";
-import {
-  decodeStructuredValue,
-  encodeStructuredValue,
-} from "../core/storage/structured-clone";
+import { decodeStructuredValue } from "../core/storage/structured-clone";
+import { encodeStructuredValue } from "../core/storage/structured-clone-preview";
 import type { OriginScanRecord } from "../core/storage/types";
 
 describe("read-only SQLite inspector against real SQLite3 files", () => {

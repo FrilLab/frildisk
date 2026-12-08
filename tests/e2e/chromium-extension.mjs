@@ -105,8 +105,8 @@ async function runSuite() {
       const prodManifest = JSON.parse(
         readFileSync(join(EXTENSION_DIR, "manifest.json"), "utf-8"),
       );
-      assert.equal(prodManifest.version, "1.99.2", "Expected CWS-compatible pre-release numeric version 1.99.2");
-      assert.equal(prodManifest.version_name, "2.0.0-rc.2", "Expected version_name 2.0.0-rc.2");
+      assert.equal(prodManifest.version, "1.99.3", "Expected CWS-compatible pre-release numeric version 1.99.3");
+      assert.equal(prodManifest.version_name, "2.0.0-rc.3", "Expected version_name 2.0.0-rc.3");
       assert.equal(
         prodManifest.host_permissions,
         undefined,
@@ -150,6 +150,57 @@ async function runSuite() {
         assert.equal(stateRes.data.capabilities.hasNotifications, false);
         assert.equal(stateRes.data.capabilities.hasAlarms, false);
         record("PROD-UNMODIFIED", "Optional permissions ungranted by default", "PASS");
+
+        // P0-8: Verify unmodified production permission containment, idempotent revoke & passive-scan gate
+        const permState = await popup.evaluate(async () => {
+          const hasHostBefore = await chrome.permissions.contains({
+            origins: ["http://localhost:4173/*"],
+          });
+          const hasNotifBefore = await chrome.permissions.contains({
+            permissions: ["notifications"],
+          });
+          const removeUngranted = await chrome.permissions.remove({
+            origins: ["http://localhost:4173/*"],
+          });
+          const hasHostAfter = await chrome.permissions.contains({
+            origins: ["http://localhost:4173/*"],
+          });
+          return {
+            hasHostBefore,
+            hasNotifBefore,
+            removeUngranted,
+            hasHostAfter,
+          };
+        });
+        assert.equal(permState.hasHostBefore, false);
+        assert.equal(permState.hasNotifBefore, false);
+        assert.equal(permState.hasHostAfter, false);
+
+        // Enable passiveScanEnabled in Settings on unmodified prod build & reload labTab -> MUST NOT scan ungranted origin!
+        await sendExtMsg(popup, {
+          type: "UPDATE_SETTINGS",
+          patch: { passiveScanEnabled: true },
+        });
+        await labTab.reload({ waitUntil: "networkidle" });
+        await labTab.waitForTimeout(350);
+        const stateAfterPassive = await sendExtMsg(popup, { type: "GET_STATE" });
+        assert.equal(
+          stateAfterPassive.data.origins.length,
+          0,
+          "Passive scanning MUST NOT record ungranted origins on unmodified production build",
+        );
+
+        // P0-8: Verify stale/unknown plan IDs fail closed (simulating post-SW-restart in-memory clearance)
+        const stalePlanAfterRestart = await sendExtMsg(popup, {
+          type: "EXECUTE_RESTORE_PLAN",
+          planId: "restore-sw-restarted-nonexistent",
+          userConfirmed: true,
+          overwriteRiskAcknowledged: false,
+        });
+        assert.equal(stalePlanAfterRestart.ok, true);
+        assert.equal(stalePlanAfterRestart.data.status, "blocked");
+        assert.equal(stalePlanAfterRestart.data.errors[0]?.code, "NOT_FOUND");
+        record("PROD-UNMODIFIED", "Permission containment, ungranted passive-scan block & post-SW-restart fail-closed plan check", "PASS");
 
         // Verify runtime request validation rejects malformed payloads at the boundary
         const malformedRes = await sendExtMsg(popup, {
@@ -317,7 +368,35 @@ async function runSuite() {
       assert.equal(largeChunk.ok, true);
       assert.equal(largeChunk.data.totalBytes, 4 * 1024 * 1024);
       assert.equal(largeChunk.data.done, false);
-      record("HARNESS-LOCALHOST", "OPFS traversal, 4 MiB chunked read & inert SVG XSS guard", "PASS");
+
+      // P0-4 & P0-6: Full 4 MiB document-bound OPFS read session transfer
+      const opfsSess = await sendExtMsg(dashboard, {
+        type: "START_OPFS_READ_SESSION",
+        tabId: t4173.tabId,
+        origin: t4173.origin,
+        path: "large/large-4mb.bin",
+      });
+      assert.equal(opfsSess.ok, true);
+      let opfsStreamedBytes = 0;
+      let opfsDone = false;
+      while (!opfsDone) {
+        const ch = await sendExtMsg(dashboard, {
+          type: "READ_OPFS_SESSION_CHUNK",
+          sessionId: opfsSess.data.sessionId,
+          offset: opfsStreamedBytes,
+          length: 256 * 1024,
+        });
+        assert.equal(ch.ok, true);
+        opfsStreamedBytes += Buffer.from(ch.data.base64, "base64").byteLength;
+        opfsDone = ch.data.done;
+      }
+      assert.equal(opfsStreamedBytes, 4 * 1024 * 1024);
+      record(
+        "HARNESS-LOCALHOST",
+        "OPFS traversal, 4 MiB document-bound chunked download & inert SVG XSS guard",
+        "PASS",
+        `streamedOpfs=${opfsStreamedBytes} B`,
+      );
 
       // 3. IndexedDB Inspector (structured clone, Blob, no auto-creation)
       const idbDbs = await sendExtMsg(dashboard, {
@@ -619,7 +698,30 @@ async function runSuite() {
         `status=${cleanExec.data.status}, logicalRemoved=${cleanExec.data.logicalRemovedBytes} B`,
       );
 
-      // 9. Navigation & Same-Origin Reload invalidate pending cleanup plan (documentId binding)
+      // 9. Navigation & Same-Origin Reload invalidate pending cleanup plan, OPFS download session & pinned Inspector mutation (P0-6)
+      // Re-seed one OPFS file on 4173 so we can verify pinned reload protection on both download & delete
+      await tab4173.evaluate(async () => {
+        const root = await navigator.storage.getDirectory();
+        const fh = await root.getFileHandle("reload-guard.txt", { create: true });
+        const w = await fh.createWritable();
+        await w.write("MUST-SURVIVE-RELOAD");
+        await w.close();
+      });
+      const pinnedBeforeReload = await sendExtMsg(dashboard, {
+        type: "RESOLVE_INSPECTOR_CONTEXT",
+        tabId: t4173.tabId,
+        origin: "http://localhost:4173",
+      });
+      assert.equal(pinnedBeforeReload.ok, true);
+      const dlSessBeforeReload = await sendExtMsg(dashboard, {
+        type: "START_OPFS_READ_SESSION",
+        tabId: t4173.tabId,
+        origin: "http://localhost:4173",
+        path: "reload-guard.txt",
+        pinnedContext: pinnedBeforeReload.data.context,
+      });
+      assert.equal(dlSessBeforeReload.ok, true);
+
       const navPlan = await sendExtMsg(dashboard, {
         type: "CREATE_CLEANUP_PLAN",
         origin: "http://localhost:4173",
@@ -641,7 +743,33 @@ async function runSuite() {
         "blocked",
         "Same-origin reload MUST invalidate documentId and block cleanup plan",
       );
-      record("HARNESS-LOCALHOST", "Same-origin reload invalidates pinned documentId for cleanup", "PASS");
+      const dlAfterReload = await sendExtMsg(dashboard, {
+        type: "READ_OPFS_SESSION_CHUNK",
+        sessionId: dlSessBeforeReload.data.sessionId,
+        offset: 0,
+        length: 64,
+      });
+      assert.equal(dlAfterReload.ok, false, "OPFS read session MUST fail closed after same-origin reload");
+      assert.equal(dlAfterReload.error.code, "STALE_DOCUMENT");
+
+      const delAfterReload = await sendExtMsg(dashboard, {
+        type: "INSPECT_OPFS_DELETE",
+        tabId: t4173.tabId,
+        origin: "http://localhost:4173",
+        path: "reload-guard.txt",
+        confirmed: true,
+        pinnedContext: pinnedBeforeReload.data.context,
+        pinnedPartition: pinnedBeforeReload.data.partition,
+      });
+      assert.equal(delAfterReload.ok, false, "Pinned Inspector delete MUST fail closed after same-origin reload");
+      assert.equal(delAfterReload.error.code, "STALE_DOCUMENT");
+      const survivedText = await tab4173.evaluate(async () => {
+        const root = await navigator.storage.getDirectory();
+        const f = await (await root.getFileHandle("reload-guard.txt")).getFile();
+        return await f.text();
+      });
+      assert.equal(survivedText, "MUST-SURVIVE-RELOAD");
+      record("HARNESS-LOCALHOST", "Same-origin reload invalidates cleanup, OPFS download session & pinned Inspector delete", "PASS");
 
       // 10. Complete Snapshot Pagination (>500 OPFS files & >100 IDB records + Cache + Sensitive Exclusion)
       await tab4174.evaluate(async () => {
@@ -745,6 +873,475 @@ async function runSuite() {
         "PASS",
         `opfs=${exportedOpfs.length}, idbRecords=${idbJson.records.length}, cache=${exportedCache.length}, omitted=${exported.data.manifest.omittedEntries.length}`,
       );
+
+      // 10b. P0-1, P0-2, P0-4, P0-7: Lossless >256 KiB IndexedDB + Multi-Variant Cache Streaming Backup & Chunked Restore
+      await tab4174.evaluate(async () => {
+        // Seed rich IndexedDB store with >256 KiB Blob, ArrayBuffer, Float64Array, DataView,
+        // Uint8ClampedArray, BigInt64Array, BigUint64Array, Map, Set, Date, cycle, shared ref, and __frildisk_sc__ collision
+        await new Promise((resolvePromise, rejectPromise) => {
+          const req = indexedDB.open("frildisk-rc3-idb", 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            const store = db.createObjectStore("rich", { keyPath: "id" });
+            store.createIndex("byKind", "kind", { unique: false });
+          };
+          req.onerror = () => rejectPromise(req.error);
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction("rich", "readwrite");
+            const store = tx.objectStore("rich");
+
+            const blobBytes = new Uint8Array(320 * 1024);
+            for (let i = 0; i < blobBytes.length; i += 1) blobBytes[i] = (i * 29 + 3) & 0xff;
+            const bigBlob = new Blob([blobBytes], { type: "application/x-fril-rc3" });
+
+            const bigAb = new ArrayBuffer(280 * 1024);
+            const abView = new Uint8Array(bigAb);
+            for (let i = 0; i < abView.length; i += 1) abView[i] = (i * 17 + 1) & 0xff;
+
+            const bigF64 = new Float64Array(36 * 1024); // 288 KiB
+            for (let i = 0; i < bigF64.length; i += 1) bigF64[i] = i * 0.5 - 10;
+
+            const dv = new DataView(new ArrayBuffer(16));
+            dv.setUint32(0, 0xcafebabe, false);
+            dv.setFloat64(8, 3.1415926535, true);
+
+            const shared = { tag: "shared-rc3", n: 42 };
+            const cycle = { label: "cycle-root" };
+            cycle.self = cycle;
+            const nestedMap = new Map([["nestedSet", new Set(["alpha", 99])]]);
+            nestedMap.set("self", nestedMap);
+
+            store.put({
+              id: "rich-1",
+              kind: "full-types",
+              bigBlob,
+              bigAb,
+              bigF64,
+              dv,
+              clamped: new Uint8ClampedArray([1, 127, 255]),
+              bi64: new BigInt64Array([-9007199254740993n, 9007199254740995n]),
+              bu64: new BigUint64Array([0n, 18446744073709551615n]),
+              dt: new Date(1_735_000_000_000),
+              nestedMap,
+              cycle,
+              sharedA: shared,
+              sharedB: shared,
+              reserved: { __frildisk_sc__: "user-literal-rc3" },
+            });
+            store.put({ id: "rich-2", kind: "plain", note: "second-record" });
+
+            tx.oncomplete = () => {
+              db.close();
+              resolvePromise();
+            };
+            tx.onerror = () => {
+              db.close();
+              rejectPromise(tx.error);
+            };
+          };
+        });
+
+        // Seed multi-variant Cache Storage (Vary: X-Variant request header identity + query variants + 204 + sensitive header/query)
+        const vCache = await caches.open("frildisk-variants-cache");
+        await vCache.put(
+          new Request("http://localhost:4174/api/greet", {
+            headers: { "X-Variant": "ko" },
+          }),
+          new Response("Annyeong-KO", {
+            status: 200,
+            headers: { "Content-Type": "text/plain", Vary: "X-Variant" },
+          }),
+        );
+        await vCache.put(
+          new Request("http://localhost:4174/api/item?variant=a"),
+          new Response("Variant-A", { status: 200, headers: { "Content-Type": "text/plain" } }),
+        );
+        await vCache.put(
+          new Request("http://localhost:4174/api/item?variant=b"),
+          new Response("Variant-B", { status: 200, headers: { "Content-Type": "text/plain" } }),
+        );
+        await vCache.put(
+          new Request("http://localhost:4174/api/empty"),
+          new Response(null, { status: 204, statusText: "No Content" }),
+        );
+        await vCache.put(
+          new Request("http://localhost:4174/api/with-secret-header"),
+          new Response("hdr-secret", {
+            status: 200,
+            headers: { "X-API-Key": "super-secret-api-key" },
+          }),
+        );
+        await vCache.put(
+          new Request("http://localhost:4174/api/secret?token=supersecret123"),
+          new Response("secret-body", { status: 200 }),
+        );
+      });
+
+      // Stream export via START_SNAPSHOT_EXPORT_SESSION -> NEXT_SNAPSHOT_EXPORT_CHUNK (P0-4!)
+      const streamStart = await sendExtMsg(dashboard, {
+        type: "START_SNAPSHOT_EXPORT_SESSION",
+        tabId: t4174.tabId,
+        origin: "http://localhost:4174",
+        kinds: ["indexeddb", "cache-storage"],
+      });
+      assert.equal(streamStart.ok, true, `Stream export start failed: ${JSON.stringify(streamStart)}`);
+      const streamedChunks = new Map();
+      let streamedManifest = null;
+      let streamedExportBytes = 0;
+      while (!streamedManifest) {
+        const nextEv = await sendExtMsg(dashboard, {
+          type: "NEXT_SNAPSHOT_EXPORT_CHUNK",
+          sessionId: streamStart.data.sessionId,
+        });
+        assert.equal(nextEv.ok, true, `Stream chunk failed: ${JSON.stringify(nextEv)}`);
+        if (nextEv.data.event === "entry-chunk") {
+          const arr = streamedChunks.get(nextEv.data.archivePath) ?? [];
+          if (nextEv.data.base64) {
+            const buf = Buffer.from(nextEv.data.base64, "base64");
+            arr.push(buf);
+            streamedExportBytes += buf.byteLength;
+          }
+          streamedChunks.set(nextEv.data.archivePath, arr);
+        } else {
+          streamedManifest = nextEv.data.manifest;
+        }
+      }
+      assert.ok(streamedManifest, "Streaming export must emit final manifest");
+      assert.ok(
+        streamedManifest.omittedEntries.some(
+          (o) =>
+            o.kind === "cache-storage" &&
+            o.path.includes("with-secret-header") &&
+            o.reason === "sensitive-excluded-by-default",
+        ),
+        "Cache entry with sensitive X-API-Key header MUST be omitted rather than silently stripped",
+      );
+      assert.ok(
+        streamedManifest.omittedEntries.some(
+          (o) =>
+            o.kind === "cache-storage" &&
+            o.path.includes("token=") &&
+            o.reason === "sensitive-excluded-by-default",
+        ),
+        "Sensitive query param cache URL MUST be excluded by default",
+      );
+      assert.ok(
+        streamedManifest.entries.some((e) => e.metadata?.binarySidecar === true),
+        "Expected >64 KiB IndexedDB binaries exported as separate binarySidecar archive entries",
+      );
+
+      // P0-2: Rename conflict policy MUST be rejected for IndexedDB/Cache manifest
+      const renameStart = await sendExtMsg(dashboard, {
+        type: "START_RESTORE_STAGING",
+        tabId: t4174.tabId,
+        origin: "http://localhost:4174",
+        manifest: streamedManifest,
+        conflictPolicy: "rename",
+      });
+      assert.equal(renameStart.ok, true);
+      for (const entry of streamedManifest.entries) {
+        if (!entry.archivePath) continue;
+        const fullBuf = Buffer.concat(streamedChunks.get(entry.archivePath) ?? []);
+        const ap = await sendExtMsg(dashboard, {
+          type: "APPEND_RESTORE_CHUNK",
+          sessionId: renameStart.data.sessionId,
+          archivePath: entry.archivePath,
+          base64: fullBuf.toString("base64"),
+          done: true,
+        });
+        assert.equal(ap.ok, true);
+      }
+      const renamePlan = await sendExtMsg(dashboard, {
+        type: "FINALIZE_RESTORE_PLAN",
+        sessionId: renameStart.data.sessionId,
+      });
+      assert.equal(renamePlan.ok, true);
+      assert.equal(
+        renamePlan.data.valid,
+        false,
+        "Conflict policy 'rename' MUST be rejected for IndexedDB & Cache Storage manifests",
+      );
+
+      // Clear frildisk-rc3-idb/rich AND frildisk-variants-cache, then restore via chunked staging!
+      await tab4174.evaluate(async () => {
+        await caches.delete("frildisk-variants-cache");
+        await new Promise((resolvePromise, rejectPromise) => {
+          const req = indexedDB.open("frildisk-rc3-idb");
+          req.onerror = () => rejectPromise(req.error);
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction("rich", "readwrite");
+            tx.objectStore("rich").clear();
+            tx.oncomplete = () => {
+              db.close();
+              resolvePromise();
+            };
+          };
+        });
+      });
+
+      const stageStart = await sendExtMsg(dashboard, {
+        type: "START_RESTORE_STAGING",
+        tabId: t4174.tabId,
+        origin: "http://localhost:4174",
+        manifest: streamedManifest,
+        conflictPolicy: "skip",
+      });
+      assert.equal(stageStart.ok, true);
+      let stagedRestoreBytes = 0;
+      for (const entry of streamedManifest.entries) {
+        if (!entry.archivePath) continue;
+        const fullBuf = Buffer.concat(streamedChunks.get(entry.archivePath) ?? []);
+        stagedRestoreBytes += fullBuf.byteLength;
+        for (let off = 0; off < fullBuf.byteLength || off === 0; off += 256 * 1024) {
+          const end = Math.min(off + 256 * 1024, fullBuf.byteLength);
+          const ap = await sendExtMsg(dashboard, {
+            type: "APPEND_RESTORE_CHUNK",
+            sessionId: stageStart.data.sessionId,
+            archivePath: entry.archivePath,
+            base64: fullBuf.subarray(off, end).toString("base64"),
+            done: end >= fullBuf.byteLength,
+          });
+          assert.equal(ap.ok, true);
+          if (end >= fullBuf.byteLength) break;
+        }
+      }
+      const chunkedPlan = await sendExtMsg(dashboard, {
+        type: "FINALIZE_RESTORE_PLAN",
+        sessionId: stageStart.data.sessionId,
+      });
+      assert.equal(chunkedPlan.ok, true);
+      assert.equal(chunkedPlan.data.valid, true);
+
+      const chunkedRestoreExec = await sendExtMsg(dashboard, {
+        type: "EXECUTE_RESTORE_PLAN",
+        planId: chunkedPlan.data.id,
+        userConfirmed: true,
+        overwriteRiskAcknowledged: false,
+      });
+      assert.equal(chunkedRestoreExec.ok, true);
+      assert.equal(chunkedRestoreExec.data.status, "completed");
+      assert.ok(chunkedRestoreExec.data.restoredRecords >= 2);
+      assert.ok(
+        chunkedRestoreExec.data.restoredCacheEntries >= 3,
+        `Expected >=3 restoredCacheEntries, got ${JSON.stringify(chunkedRestoreExec.data)}; exportedCache=${JSON.stringify(streamedManifest.entries.filter((e) => e.kind === "cache-storage"))}; omitted=${JSON.stringify(streamedManifest.omittedEntries)}`,
+      );
+
+      // Inspect ACTUAL restored IndexedDB values & Cache variants directly inside Chromium!
+      const verifiedRestored = await tab4174.evaluate(async () => {
+        const rec = await new Promise((resolvePromise, rejectPromise) => {
+          const req = indexedDB.open("frildisk-rc3-idb");
+          req.onerror = () => rejectPromise(req.error);
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction("rich", "readonly");
+            const g = tx.objectStore("rich").get("rich-1");
+            g.onsuccess = () => {
+              const r = g.result;
+              db.close();
+              resolvePromise(r);
+            };
+          };
+        });
+        const blobArr = new Uint8Array(await rec.bigBlob.arrayBuffer());
+        let blobMatches = blobArr.byteLength === 320 * 1024;
+        for (let i = 0; i < blobArr.byteLength && blobMatches; i += 1) {
+          if (blobArr[i] !== ((i * 29 + 3) & 0xff)) blobMatches = false;
+        }
+        const abArr = new Uint8Array(rec.bigAb);
+        let abMatches = abArr.byteLength === 280 * 1024;
+        for (let i = 0; i < abArr.byteLength && abMatches; i += 1) {
+          if (abArr[i] !== ((i * 17 + 1) & 0xff)) abMatches = false;
+        }
+        const vCache = await caches.open("frildisk-variants-cache");
+        const enWrongVariantRes = await vCache.match(
+          new Request("http://localhost:4174/api/greet", {
+            headers: { "X-Variant": "en" },
+          }),
+          { ignoreVary: false },
+        );
+        const koRes = await vCache.match(
+          new Request("http://localhost:4174/api/greet", {
+            headers: { "X-Variant": "ko" },
+          }),
+          { ignoreVary: false },
+        );
+        const varARes = await vCache.match("http://localhost:4174/api/item?variant=a");
+        const varBRes = await vCache.match("http://localhost:4174/api/item?variant=b");
+        const emptyRes = await vCache.match("http://localhost:4174/api/empty");
+        return {
+          isBlob: rec.bigBlob instanceof Blob,
+          blobType: rec.bigBlob?.type,
+          blobMatches,
+          isAb: rec.bigAb instanceof ArrayBuffer,
+          abMatches,
+          isF64: rec.bigF64 instanceof Float64Array,
+          f64Len: rec.bigF64?.length,
+          f64Sample: rec.bigF64?.[100],
+          isDv: rec.dv instanceof DataView,
+          dvU32: rec.dv?.getUint32(0, false),
+          isClamped: rec.clamped instanceof Uint8ClampedArray,
+          clampedVals: Array.from(rec.clamped ?? []),
+          isBi64: rec.bi64 instanceof BigInt64Array,
+          bi64First: rec.bi64?.[0]?.toString(),
+          isBu64: rec.bu64 instanceof BigUint64Array,
+          bu64Second: rec.bu64?.[1]?.toString(),
+          isDate: rec.dt instanceof Date,
+          dtMs: rec.dt?.getTime(),
+          isMap: rec.nestedMap instanceof Map,
+          mapSelfRef: rec.nestedMap?.get("self") === rec.nestedMap,
+          setHasAlpha: rec.nestedMap?.get("nestedSet")?.has("alpha"),
+          cyclePreserved: rec.cycle?.self === rec.cycle,
+          sharedPreserved: rec.sharedA === rec.sharedB,
+          reservedTagValue: rec.reserved?.__frildisk_sc__,
+          enWrongMatched: Boolean(enWrongVariantRes),
+          koText: koRes ? await koRes.text() : null,
+          varAText: varARes ? await varARes.text() : null,
+          varBText: varBRes ? await varBRes.text() : null,
+          emptyStatus: emptyRes?.status ?? null,
+        };
+      });
+
+      assert.equal(verifiedRestored.isBlob, true);
+      assert.equal(verifiedRestored.blobType, "application/x-fril-rc3");
+      assert.equal(verifiedRestored.blobMatches, true, "Restored 320 KiB Blob MUST match original bytes bit-for-bit");
+      assert.equal(verifiedRestored.isAb, true);
+      assert.equal(verifiedRestored.abMatches, true, "Restored 280 KiB ArrayBuffer MUST match bit-for-bit");
+      assert.equal(verifiedRestored.isF64, true);
+      assert.equal(verifiedRestored.f64Len, 36 * 1024);
+      assert.equal(verifiedRestored.f64Sample, 100 * 0.5 - 10);
+      assert.equal(verifiedRestored.isDv, true);
+      assert.equal(verifiedRestored.dvU32, 0xcafebabe);
+      assert.equal(verifiedRestored.isClamped, true);
+      assert.deepEqual(verifiedRestored.clampedVals, [1, 127, 255]);
+      assert.equal(verifiedRestored.isBi64, true);
+      assert.equal(verifiedRestored.bi64First, "-9007199254740993");
+      assert.equal(verifiedRestored.isBu64, true);
+      assert.equal(verifiedRestored.bu64Second, "18446744073709551615");
+      assert.equal(verifiedRestored.isDate, true);
+      assert.equal(verifiedRestored.dtMs, 1_735_000_000_000);
+      assert.equal(verifiedRestored.isMap, true);
+      assert.equal(verifiedRestored.mapSelfRef, true);
+      assert.equal(verifiedRestored.setHasAlpha, true);
+      assert.equal(verifiedRestored.cyclePreserved, true);
+      assert.equal(verifiedRestored.sharedPreserved, true);
+      assert.equal(verifiedRestored.reservedTagValue, "user-literal-rc3");
+      assert.equal(verifiedRestored.enWrongMatched, false, "Wrong Vary variant MUST NOT falsely match restored entry");
+      assert.equal(verifiedRestored.koText, "Annyeong-KO", "Matching Vary request header MUST return exact restored variant");
+      assert.equal(verifiedRestored.varAText, "Variant-A");
+      assert.equal(verifiedRestored.varBText, "Variant-B");
+      assert.equal(verifiedRestored.emptyStatus, 204);
+      record(
+        "HARNESS-LOCALHOST",
+        "Lossless >256 KiB IDB & multi-variant Cache (Vary + 204) streaming export & chunked restore",
+        "PASS",
+        `streamedExport=${streamedExportBytes} B, chunkedRestore=${stagedRestoreBytes} B`,
+      );
+
+      // 10c. P0-2: Partial IndexedDB store restore accounting (2 committed + 1 keyPath mismatch -> status='partial', restoredRecords=2, failedCount=1)
+      await tab4174.evaluate(async () => {
+        await new Promise((resolvePromise, rejectPromise) => {
+          const req = indexedDB.open("frildisk-rc3-idb");
+          req.onerror = () => rejectPromise(req.error);
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction("rich", "readwrite");
+            tx.objectStore("rich").clear();
+            tx.oncomplete = () => {
+              db.close();
+              resolvePromise();
+            };
+          };
+        });
+      });
+      const partialStorePayload = Buffer.from(
+        JSON.stringify({
+          codecVersion: 2,
+          dbName: "frildisk-rc3-idb",
+          version: 1,
+          storeName: "rich",
+          keyPath: "id",
+          autoIncrement: false,
+          indexes: [{ name: "byKind", keyPath: "kind", unique: false, multiEntry: false }],
+          records: [
+            { encodedKey: "p-1", encodedValue: { id: "p-1", kind: "ok" } },
+            { encodedKey: "p-2", encodedValue: { id: "p-2", kind: "ok" } },
+            // Deliberate inline keyPath mismatch on 3rd record!
+            { encodedKey: "p-3-declared", encodedValue: { id: "p-3-WRONG", kind: "bad" } },
+          ],
+        }),
+        "utf-8",
+      );
+      const { createHash } = await import("node:crypto");
+      const partialSha = createHash("sha256").update(partialStorePayload).digest("hex");
+      const partialManifest = {
+        schemaVersion: "1.0.0",
+        id: "snap-partial-acct-test",
+        mode: "full",
+        restorable: true,
+        completeness: "complete",
+        createdAt: Date.now(),
+        extensionVersion: "2.0.0-rc.3",
+        origin: "http://localhost:4174",
+        partition: "first-party",
+        includedKinds: ["indexeddb"],
+        totalEntries: 1,
+        totalMeasuredBytes: partialStorePayload.byteLength,
+        selectedBytes: partialStorePayload.byteLength,
+        exportedBytes: partialStorePayload.byteLength,
+        counts: { selected: 1, exported: 1, skipped: 0, failed: 0, unsupported: 0 },
+        omittedEntries: [],
+        sensitiveIncluded: false,
+        cookiesExcluded: true,
+        sensitiveContentWarning: "test",
+        entries: [
+          {
+            id: "idb:frildisk-rc3-idb:rich",
+            kind: "indexeddb",
+            path: "frildisk-rc3-idb/rich",
+            bytes: partialStorePayload.byteLength,
+            sha256: partialSha,
+            archivePath: "indexeddb/store-0.json",
+          },
+        ],
+      };
+      const partialPrep = await sendExtMsg(dashboard, {
+        type: "PREPARE_RESTORE_PLAN",
+        tabId: t4174.tabId,
+        origin: "http://localhost:4174",
+        manifest: partialManifest,
+        conflictPolicy: "skip",
+        payloads: { "indexeddb/store-0.json": partialStorePayload.toString("base64") },
+      });
+      assert.equal(partialPrep.ok, true);
+      const partialExec = await sendExtMsg(dashboard, {
+        type: "EXECUTE_RESTORE_PLAN",
+        planId: partialPrep.data.id,
+        userConfirmed: true,
+        overwriteRiskAcknowledged: false,
+      });
+      assert.equal(partialExec.ok, true);
+      assert.equal(partialExec.data.status, "partial", "Must report partial when 2 records commit and 1 fails");
+      assert.equal(partialExec.data.restoredRecords, 2, "Must report 2 committed IDB records");
+      assert.equal(partialExec.data.failedCount, 1, "Must report 1 failed record");
+      assert.ok(partialExec.data.partialStores.includes("frildisk-rc3-idb/rich"));
+      const finalDbKeys = await tab4174.evaluate(async () => {
+        return await new Promise((resolvePromise) => {
+          const req = indexedDB.open("frildisk-rc3-idb");
+          req.onsuccess = () => {
+            const db = req.result;
+            const g = db.transaction("rich", "readonly").objectStore("rich").getAllKeys();
+            g.onsuccess = () => {
+              const keys = g.result;
+              db.close();
+              resolvePromise(keys);
+            };
+          };
+        });
+      });
+      assert.deepEqual(finalDbKeys.sort(), ["p-1", "p-2"], "Final DB MUST contain the 2 committed records");
+      record("HARNESS-LOCALHOST", "Partial IndexedDB restore accounting accurately reports committed records + failed record", "PASS");
 
       // 11. Trusted Restore Security: Tampered Payload, Post-Plan Conflict, Duplicate Use, Protected Origin, Same-Origin Reload
       // 11a. Tampered payload MUST be rejected by PREPARE_RESTORE_PLAN
@@ -1087,8 +1684,12 @@ async function runSuite() {
 
     const prodCount = results.filter((r) => r.phase === "PROD-UNMODIFIED").length;
     const harnessCount = results.filter((r) => r.phase === "HARNESS-LOCALHOST").length;
+    const mem = process.memoryUsage();
     console.log(
       `\nReal Chromium E2E Summary: ${results.length}/${results.length} PASSED (${prodCount} unmodified-prod + ${harnessCount} localhost-harness).`,
+    );
+    console.log(
+      `Observed E2E runner memory: rss=${(mem.rss / 1024 / 1024).toFixed(1)} MiB, heapUsed=${(mem.heapUsed / 1024 / 1024).toFixed(1)} MiB`,
     );
   } finally {
     for (const s of servers) s.close();
