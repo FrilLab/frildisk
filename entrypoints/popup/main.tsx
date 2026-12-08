@@ -30,6 +30,7 @@ import { CleanupDialog } from "../../ui/components/CleanupDialog";
 import {
   Button,
   ErrorAlert,
+  FrilDiskWordmark,
   InfoBanner,
   ProtectedBadge,
   StatusBadge,
@@ -97,12 +98,12 @@ function PopupApp() {
       {/* Header */}
       <header className="flex items-center justify-between border-b pb-2.5">
         <div className="flex items-center gap-2">
-          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[#1186CE] text-white">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#1186CE] text-white">
             <HardDrive className="h-4 w-4" />
           </div>
           <div>
-            <h1 className="text-sm font-bold leading-tight">
-              <span className="text-[#1186CE]">Fril</span>Disk
+            <h1 className="flex items-center leading-none">
+              <FrilDiskWordmark className="h-5" />
             </h1>
             <p className="text-[11px] fd-text-muted">{t.appTagline}</p>
           </div>

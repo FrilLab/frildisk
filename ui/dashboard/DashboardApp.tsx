@@ -27,7 +27,13 @@ import {
   sendRequest,
 } from "../../core/transport/protocol";
 import { CleanupDialog } from "../components/CleanupDialog";
-import { Button, ErrorAlert, Input, Select } from "../components/primitives";
+import {
+  Button,
+  ErrorAlert,
+  FrilDiskWordmark,
+  Input,
+  Select,
+} from "../components/primitives";
 import { useTheme } from "../hooks/useTheme";
 import { StorageInspectorApp } from "../inspector/StorageInspectorApp";
 import { HistoryView } from "./views/HistoryView";
@@ -157,12 +163,12 @@ export function DashboardApp() {
       {/* Left Sidebar */}
       <aside className="fd-surface flex w-52 shrink-0 flex-col border-r p-3">
         <div className="mb-4 flex items-center gap-2 px-1">
-          <div className="flex h-8 w-8 items-center justify-center rounded-md bg-[#1186CE] text-white">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[#1186CE] text-white">
             <HardDrive className="h-4 w-4" />
           </div>
           <div>
-            <div className="text-sm font-bold leading-tight">
-              <span className="text-[#1186CE]">Fril</span>Disk
+            <div className="flex items-center leading-none">
+              <FrilDiskWordmark className="h-5" />
             </div>
             <div className="text-[10px] fd-text-muted">{t.appTagline}</div>
           </div>
