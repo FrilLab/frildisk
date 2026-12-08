@@ -49,12 +49,17 @@ const ALLOWED_REQUEST_TYPES = new Set<string>([
   "GET_CLEANUP_LOGS",
   "GET_ACTIVITY_SAMPLES",
   "CLEAR_HISTORY",
+  "RESOLVE_INSPECTOR_CONTEXT",
+  "START_OPFS_READ_SESSION",
+  "READ_OPFS_SESSION_CHUNK",
+  "CLOSE_OPFS_READ_SESSION",
   "INSPECT_OPFS_LIST",
   "INSPECT_OPFS_PREVIEW",
   "INSPECT_OPFS_READ_CHUNK",
   "INSPECT_OPFS_HASH",
   "INSPECT_OPFS_DELETE",
   "INSPECT_OPFS_LIST_ALL",
+  "INSPECT_OPFS_TRAVERSE",
   "INSPECT_IDB_DATABASES",
   "INSPECT_IDB_RECORDS",
   "INSPECT_IDB_PUT_RECORD",
@@ -75,8 +80,14 @@ const ALLOWED_REQUEST_TYPES = new Set<string>([
   "LIST_SNAPSHOTS",
   "CREATE_METADATA_SNAPSHOT",
   "EXPORT_FULL_SNAPSHOT_DATA",
+  "START_SNAPSHOT_EXPORT_SESSION",
+  "NEXT_SNAPSHOT_EXPORT_CHUNK",
+  "CLOSE_SNAPSHOT_EXPORT_SESSION",
   "DELETE_SNAPSHOT",
   "PREPARE_RESTORE_PLAN",
+  "START_RESTORE_STAGING",
+  "APPEND_RESTORE_CHUNK",
+  "FINALIZE_RESTORE_PLAN",
   "EXECUTE_RESTORE_PLAN",
   "LIST_RULES",
   "SAVE_RULE",
@@ -304,12 +315,67 @@ export function validateRuntimeRequest(
       break;
     case "CREATE_METADATA_SNAPSHOT":
     case "EXPORT_FULL_SNAPSHOT_DATA":
+    case "START_SNAPSHOT_EXPORT_SESSION":
       if (
         !isFiniteInt(msg.tabId, 0) ||
         !isValidOrigin(msg.origin) ||
         !isCleanableKindArray(msg.kinds)
       ) {
         return err(`Invalid snapshot parameters for ${msg.type}.`);
+      }
+      break;
+    case "RESOLVE_INSPECTOR_CONTEXT":
+    case "INSPECT_OPFS_TRAVERSE":
+      if (!isFiniteInt(msg.tabId, 0) || !isValidOrigin(msg.origin)) {
+        return err(`Invalid parameters for ${msg.type}.`);
+      }
+      break;
+    case "START_OPFS_READ_SESSION":
+      if (
+        !isFiniteInt(msg.tabId, 0) ||
+        !isValidOrigin(msg.origin) ||
+        !isNonEmptyString(msg.path, 4096)
+      ) {
+        return err("Invalid START_OPFS_READ_SESSION parameters.");
+      }
+      break;
+    case "READ_OPFS_SESSION_CHUNK":
+      if (
+        !isNonEmptyString(msg.sessionId, 128) ||
+        !isFiniteInt(msg.offset, 0) ||
+        !isFiniteInt(msg.length, 1, 1024 * 1024)
+      ) {
+        return err("Invalid READ_OPFS_SESSION_CHUNK parameters.");
+      }
+      break;
+    case "CLOSE_OPFS_READ_SESSION":
+    case "NEXT_SNAPSHOT_EXPORT_CHUNK":
+    case "CLOSE_SNAPSHOT_EXPORT_SESSION":
+    case "FINALIZE_RESTORE_PLAN":
+      if (!isNonEmptyString(msg.sessionId, 128)) {
+        return err(`Invalid sessionId for ${msg.type}.`);
+      }
+      break;
+    case "START_RESTORE_STAGING":
+      if (
+        !isFiniteInt(msg.tabId, 0) ||
+        !isValidOrigin(msg.origin) ||
+        !msg.manifest ||
+        typeof msg.manifest !== "object" ||
+        typeof msg.conflictPolicy !== "string" ||
+        !CONFLICT_POLICIES.has(msg.conflictPolicy)
+      ) {
+        return err("Invalid START_RESTORE_STAGING parameters.");
+      }
+      break;
+    case "APPEND_RESTORE_CHUNK":
+      if (
+        !isNonEmptyString(msg.sessionId, 128) ||
+        !isNonEmptyString(msg.archivePath, 4096) ||
+        typeof msg.base64 !== "string" ||
+        typeof msg.done !== "boolean"
+      ) {
+        return err("Invalid APPEND_RESTORE_CHUNK parameters.");
       }
       break;
     case "DELETE_SNAPSHOT":

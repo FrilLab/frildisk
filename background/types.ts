@@ -3,15 +3,17 @@ import type { FrilDiskStore } from "../core/persistence/db";
 import type { StorageError } from "../core/storage/types";
 import type { FrilDiskResponse } from "../core/transport/protocol";
 import type { ExecutionContextService } from "./services/execution-context";
+import type { StorageMutationCoordinator } from "./services/mutation-coordinator";
 import type { OperationRegistry } from "./services/operation-registry";
 import type { PermissionService } from "./services/permission-service";
 
-export const EXTENSION_VERSION = "2.0.0-rc.2";
+export const EXTENSION_VERSION = "2.0.0-rc.3";
 
 export interface BackgroundContext {
   readonly store: FrilDiskStore;
   readonly scanner: ScanCoordinator;
   readonly execution: ExecutionContextService;
+  readonly mutations: StorageMutationCoordinator;
   readonly operations: OperationRegistry;
   readonly permissions: PermissionService;
   syncRulesAlarm: () => Promise<void>;

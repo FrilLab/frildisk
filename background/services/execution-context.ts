@@ -140,6 +140,8 @@ export class ExecutionContextService {
     operationClass: PrivilegedOperationClass;
     pinnedContext?: ExecutionContextRef;
     pinnedPartition?: StoragePartitionState;
+    /** Require a verified documentId binding (fail closed; never fall back to frameIds: [0]). */
+    requirePinnedDocument?: boolean;
     func: (...args: Args) => Promise<PageOpResult<T>>;
     args: Args;
   }): Promise<T> {
@@ -210,17 +212,17 @@ export class ExecutionContextService {
       }
     }
 
-    // Bind directly to documentIds when pinned so same-origin reload/navigation FAILS CLOSED!
+    // P0-6: NEVER fall back to frameIds: [0] for destructive operations or document-bound sessions!
     const pinnedDocId = params.pinnedContext?.documentId;
     if (
-      params.operationClass === "destructive" &&
-      params.pinnedContext &&
+      (params.operationClass === "destructive" ||
+        params.requirePinnedDocument) &&
       !pinnedDocId
     ) {
       throw {
         code: "STALE_DOCUMENT",
         message:
-          "Destructive operation refused: missing verified documentId binding.",
+          "Operation refused: missing verified documentId binding (refusing unsafe frameIds fallback).",
         recoverable: true,
         origin: canonical,
       } satisfies StorageError;
@@ -280,7 +282,7 @@ export class ExecutionContextService {
     }
 
     const op = frameRes?.result;
-    if (!op || !op.ok) {
+    if (!op?.ok) {
       throw {
         code: (op?.errorCode as StorageError["code"]) ?? "EXECUTION_FAILED",
         message: op?.errorMessage ?? "Page operation failed.",

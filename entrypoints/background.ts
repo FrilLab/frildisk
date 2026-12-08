@@ -1,6 +1,7 @@
 import { evaluateAllRules, syncRulesAlarm } from "../background/handlers/rules";
 import { routeRuntimeMessage } from "../background/router";
 import { ExecutionContextService } from "../background/services/execution-context";
+import { StorageMutationCoordinator } from "../background/services/mutation-coordinator";
 import { OperationRegistry } from "../background/services/operation-registry";
 import { PermissionService } from "../background/services/permission-service";
 import type { BackgroundContext } from "../background/types";
@@ -15,6 +16,7 @@ export default defineBackground(() => {
   const store = getStore();
   const scanner = new ScanCoordinator(store);
   const execution = new ExecutionContextService();
+  const mutations = new StorageMutationCoordinator();
   const operations = new OperationRegistry();
   const permissions = new PermissionService();
 
@@ -22,6 +24,7 @@ export default defineBackground(() => {
     store,
     scanner,
     execution,
+    mutations,
     operations,
     permissions,
     syncRulesAlarm: () => syncRulesAlarm(ctx),

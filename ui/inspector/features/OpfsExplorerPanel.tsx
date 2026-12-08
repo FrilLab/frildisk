@@ -10,14 +10,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatBytes, formatTimestamp } from "../../../core/i18n";
 import {
   createChunkedBlobZipSink,
+  RESOURCE_LIMITS,
   streamZipToSink,
   type WritableZipSink,
 } from "../../../core/snapshot/archive";
 import type {
   ByteUnitSystem,
+  ExecutionContextRef,
   LocaleCode,
   OpfsEntry,
   OpfsPreviewResult,
+  StoragePartitionState,
 } from "../../../core/storage/types";
 import {
   type OpenTabTarget,
@@ -48,6 +51,8 @@ export function OpfsExplorerPanel({
   compact,
   opfsPath,
   onPathChange: setOpfsPath,
+  pinnedContext,
+  pinnedPartition,
   onError,
   onOpenSqlite,
 }: {
@@ -57,6 +62,8 @@ export function OpfsExplorerPanel({
   compact: boolean;
   opfsPath: string;
   onPathChange: (next: string) => void;
+  pinnedContext?: ExecutionContextRef | undefined;
+  pinnedPartition?: StoragePartitionState | undefined;
   onError: (msg: string | null) => void;
   onOpenSqlite: (file: {
     filePath: string;
@@ -108,23 +115,35 @@ export function OpfsExplorerPanel({
     filePath: string,
     signal?: AbortSignal,
   ): AsyncGenerator<Uint8Array> {
+    // P0-6: Document-bound OPFS read session pinned to documentId + file consistency metadata!
+    const startRes = await sendRequest({
+      type: "START_OPFS_READ_SESSION",
+      tabId: target.tabId,
+      origin: target.origin,
+      path: filePath,
+      ...(pinnedContext ? { pinnedContext } : {}),
+    });
+    if (!startRes.ok) throw new Error(startRes.error.message);
+    const { sessionId } = startRes.data;
     let offset = 0;
     let done = false;
-    while (!done) {
-      if (signal?.aborted) throw new Error("Operation cancelled.");
-      const res = await sendRequest({
-        type: "INSPECT_OPFS_READ_CHUNK",
-        tabId: target.tabId,
-        origin: target.origin,
-        path: filePath,
-        offset,
-        length: 256 * 1024,
-      });
-      if (!res.ok) throw new Error(res.error.message);
-      const bytes = b64ToUint8(res.data.base64);
-      if (bytes.byteLength > 0) yield bytes;
-      offset += bytes.byteLength;
-      done = res.data.done || bytes.byteLength === 0;
+    try {
+      while (!done) {
+        if (signal?.aborted) throw new Error("Operation cancelled.");
+        const res = await sendRequest({
+          type: "READ_OPFS_SESSION_CHUNK",
+          sessionId,
+          offset,
+          length: 256 * 1024,
+        });
+        if (!res.ok) throw new Error(res.error.message);
+        const bytes = b64ToUint8(res.data.base64);
+        if (bytes.byteLength > 0) yield bytes;
+        offset += bytes.byteLength;
+        done = res.data.done || bytes.byteLength === 0;
+      }
+    } finally {
+      void sendRequest({ type: "CLOSE_OPFS_READ_SESSION", sessionId });
     }
   }
 
@@ -159,13 +178,78 @@ export function OpfsExplorerPanel({
   }
 
   async function handleDownload(entry: OpfsEntry) {
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     try {
       onError(null);
+      const picker = (
+        window as Window & {
+          showSaveFilePicker?: (opts: {
+            suggestedName: string;
+          }) => Promise<{ createWritable: () => Promise<WritableZipSink> }>;
+        }
+      ).showSaveFilePicker;
+
+      if (typeof picker === "function") {
+        let writable: WritableZipSink | null = null;
+        try {
+          const handle = await picker({ suggestedName: entry.name });
+          writable = await handle.createWritable();
+        } catch (pickerErr) {
+          if (
+            pickerErr instanceof DOMException &&
+            pickerErr.name === "AbortError"
+          ) {
+            return;
+          }
+          writable = null;
+        }
+        if (writable) {
+          let written = 0;
+          try {
+            for await (const chunk of streamOpfsFileChunks(
+              entry.path,
+              ctrl.signal,
+            )) {
+              await writable.write(chunk);
+              written += chunk.byteLength;
+              setZipProgress(
+                `Downloading ${entry.name} (${formatBytes(written, unitSystem, locale)})`,
+              );
+            }
+            await writable.close();
+          } catch (streamErr) {
+            await writable.abort?.(streamErr);
+            throw streamErr;
+          }
+          return;
+        }
+      }
+
+      // Bounded Blob fallback when File System Access API is unavailable
+      if (
+        entry.bytes !== null &&
+        entry.bytes > RESOURCE_LIMITS.MAX_BLOB_FALLBACK_BYTES
+      ) {
+        throw new Error(
+          `File (${formatBytes(entry.bytes, unitSystem, locale)}) exceeds in-memory Blob download limit (${formatBytes(RESOURCE_LIMITS.MAX_BLOB_FALLBACK_BYTES, unitSystem, locale)}). Use Chrome's Save File Picker for direct-to-disk streaming.`,
+        );
+      }
       const parts: ArrayBuffer[] = [];
-      for await (const chunk of streamOpfsFileChunks(entry.path)) {
+      let total = 0;
+      for await (const chunk of streamOpfsFileChunks(entry.path, ctrl.signal)) {
+        total += chunk.byteLength;
+        if (total > RESOURCE_LIMITS.MAX_BLOB_FALLBACK_BYTES) {
+          throw new Error(
+            `Download exceeded bounded Blob fallback limit (${formatBytes(RESOURCE_LIMITS.MAX_BLOB_FALLBACK_BYTES, unitSystem, locale)}).`,
+          );
+        }
         const copy = new Uint8Array(chunk.byteLength);
         copy.set(chunk);
         parts.push(copy.buffer);
+        setZipProgress(
+          `Downloading ${entry.name} (${formatBytes(total, unitSystem, locale)})`,
+        );
       }
       downloadBlob(
         entry.name,
@@ -173,6 +257,9 @@ export function OpfsExplorerPanel({
       );
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      abortRef.current = null;
+      setZipProgress(null);
     }
   }
 
@@ -184,15 +271,19 @@ export function OpfsExplorerPanel({
 
     try {
       const listRes = await sendRequest({
-        type: "INSPECT_OPFS_LIST_ALL",
+        type: "INSPECT_OPFS_TRAVERSE",
         tabId: target.tabId,
         origin: target.origin,
-        maxEntries: 5000,
       });
       if (!listRes.ok) throw new Error(listRes.error.message);
+      if (!listRes.data.complete) {
+        onError(
+          `Warning: OPFS traversal was incomplete (${listRes.data.truncatedReason ?? "truncated"}). Exported ZIP may be partial.`,
+        );
+      }
 
       const prefix = opfsPath ? `${opfsPath}/` : "";
-      const files = listRes.data.filter(
+      const files = listRes.data.entries.filter(
         (f) =>
           f.kind === "file" && (prefix === "" || f.path.startsWith(prefix)),
       );
@@ -271,6 +362,13 @@ export function OpfsExplorerPanel({
   async function handleOpenSqlite(entry: OpfsEntry) {
     try {
       onError(null);
+      const maxSqliteBytes = 32 * 1024 * 1024;
+      if (entry.bytes !== null && entry.bytes > maxSqliteBytes) {
+        onError(
+          `SQLite file "${entry.name}" (${formatBytes(entry.bytes, unitSystem, locale)}) exceeds the 32 MiB in-browser read-only inspection preflight limit.`,
+        );
+        return;
+      }
       const bytes = await readOpfsFileBytes(entry.path);
       const walSibling = entries.find((e) => e.name === `${entry.name}-wal`);
       onOpenSqlite({
@@ -298,6 +396,8 @@ export function OpfsExplorerPanel({
       path: entry.path,
       recursive: entry.kind === "directory",
       confirmed: true,
+      ...(pinnedContext ? { pinnedContext } : {}),
+      ...(pinnedPartition ? { pinnedPartition } : {}),
     });
     if (!res.ok) onError(res.error.message);
     else {

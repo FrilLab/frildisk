@@ -13,7 +13,12 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getMessages } from "../../core/i18n";
-import type { ByteUnitSystem, LocaleCode } from "../../core/storage/types";
+import type {
+  ByteUnitSystem,
+  ExecutionContextRef,
+  LocaleCode,
+  StoragePartitionState,
+} from "../../core/storage/types";
 import { type OpenTabTarget, sendRequest } from "../../core/transport/protocol";
 import {
   Button,
@@ -64,6 +69,12 @@ export function StorageInspectorApp({
   );
   const [activeTab, setActiveTab] = useState<InspectorTab>("opfs");
   const [opfsPath, setOpfsPath] = useState("");
+  const [pinnedContext, setPinnedContext] = useState<
+    ExecutionContextRef | undefined
+  >(undefined);
+  const [pinnedPartition, setPinnedPartition] = useState<
+    StoragePartitionState | undefined
+  >(undefined);
   const [revealSensitive, setRevealSensitive] = useState(
     !maskSensitiveByDefault,
   );
@@ -109,6 +120,32 @@ export function StorageInspectorApp({
   useEffect(() => {
     void refreshTargets();
   }, [refreshTargets]);
+
+  useEffect(() => {
+    if (!selectedTarget) {
+      setPinnedContext(undefined);
+      setPinnedPartition(undefined);
+      return;
+    }
+    let cancelled = false;
+    void sendRequest({
+      type: "RESOLVE_INSPECTOR_CONTEXT",
+      tabId: selectedTarget.tabId,
+      origin: selectedTarget.origin,
+    }).then((res) => {
+      if (cancelled) return;
+      if (res.ok) {
+        setPinnedContext(res.data.context);
+        setPinnedPartition(res.data.partition);
+      } else {
+        setPinnedContext(undefined);
+        setPinnedPartition(undefined);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTarget]);
 
   return (
     <div className="space-y-3">
@@ -222,6 +259,8 @@ export function StorageInspectorApp({
               compact={compact}
               opfsPath={opfsPath}
               onPathChange={setOpfsPath}
+              pinnedContext={pinnedContext}
+              pinnedPartition={pinnedPartition}
               onError={setError}
               onOpenSqlite={(file) => {
                 setSqliteFile(file);

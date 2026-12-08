@@ -9,12 +9,14 @@ import type {
   CleanupPlan,
   CleanupResult,
   DuplicateGroup,
+  ExecutionContextRef,
   FrilDiskSettings,
   HistoryEntry,
   IndexedDbInfo,
   IndexedDbRecordItem,
   OpfsEntry,
   OpfsPreviewResult,
+  OpfsTraversalResult,
   OriginScanRecord,
   PwaStorageSummary,
   RestoreConflictPolicy,
@@ -25,6 +27,7 @@ import type {
   SnapshotManifest,
   StorageBucketInfo,
   StorageError,
+  StoragePartitionState,
   StorageRule,
   WebStorageItem,
 } from "../storage/types";
@@ -88,15 +91,45 @@ export type FrilDiskRequest =
     }
   | { type: "INSPECT_OPFS_HASH"; tabId: number; origin: string; path: string }
   | {
+      type: "RESOLVE_INSPECTOR_CONTEXT";
+      tabId: number;
+      origin: string;
+    }
+  | {
+      type: "START_OPFS_READ_SESSION";
+      tabId: number;
+      origin: string;
+      path: string;
+      pinnedContext?: ExecutionContextRef;
+    }
+  | {
+      type: "READ_OPFS_SESSION_CHUNK";
+      sessionId: string;
+      offset: number;
+      length: number;
+    }
+  | {
+      type: "CLOSE_OPFS_READ_SESSION";
+      sessionId: string;
+    }
+  | {
       type: "INSPECT_OPFS_DELETE";
       tabId: number;
       origin: string;
       path: string;
       recursive?: boolean;
       confirmed: boolean;
+      pinnedContext?: ExecutionContextRef;
+      pinnedPartition?: StoragePartitionState;
     }
   | {
       type: "INSPECT_OPFS_LIST_ALL";
+      tabId: number;
+      origin: string;
+      maxEntries?: number;
+    }
+  | {
+      type: "INSPECT_OPFS_TRAVERSE";
       tabId: number;
       origin: string;
       maxEntries?: number;
@@ -121,6 +154,8 @@ export type FrilDiskRequest =
       encodedKey?: unknown;
       encodedValue: unknown;
       confirmed: boolean;
+      pinnedContext?: ExecutionContextRef;
+      pinnedPartition?: StoragePartitionState;
     }
   | {
       type: "INSPECT_IDB_DELETE_RECORD";
@@ -130,6 +165,8 @@ export type FrilDiskRequest =
       storeName: string;
       encodedKey: unknown;
       confirmed: boolean;
+      pinnedContext?: ExecutionContextRef;
+      pinnedPartition?: StoragePartitionState;
     }
   | {
       type: "INSPECT_IDB_CLEAR_STORE";
@@ -138,6 +175,8 @@ export type FrilDiskRequest =
       dbName: string;
       storeName: string;
       confirmed: boolean;
+      pinnedContext?: ExecutionContextRef;
+      pinnedPartition?: StoragePartitionState;
     }
   | {
       type: "INSPECT_IDB_DELETE_DB";
@@ -145,6 +184,8 @@ export type FrilDiskRequest =
       origin: string;
       dbName: string;
       confirmed: boolean;
+      pinnedContext?: ExecutionContextRef;
+      pinnedPartition?: StoragePartitionState;
     }
   | { type: "INSPECT_CACHES_LIST"; tabId: number; origin: string }
   | {
@@ -169,7 +210,11 @@ export type FrilDiskRequest =
       origin: string;
       cacheName: string;
       url: string;
+      method?: string;
+      requestHeaders?: readonly [string, string][];
       confirmed: boolean;
+      pinnedContext?: ExecutionContextRef;
+      pinnedPartition?: StoragePartitionState;
     }
   | {
       type: "INSPECT_CACHE_DELETE_CACHE";
@@ -177,6 +222,8 @@ export type FrilDiskRequest =
       origin: string;
       cacheName: string;
       confirmed: boolean;
+      pinnedContext?: ExecutionContextRef;
+      pinnedPartition?: StoragePartitionState;
     }
   | {
       type: "INSPECT_WEB_STORAGE_LIST";
@@ -193,6 +240,8 @@ export type FrilDiskRequest =
       key: string;
       value: string;
       confirmed: boolean;
+      pinnedContext?: ExecutionContextRef;
+      pinnedPartition?: StoragePartitionState;
     }
   | {
       type: "INSPECT_WEB_STORAGE_DELETE";
@@ -201,6 +250,8 @@ export type FrilDiskRequest =
       area: "local" | "session";
       key: string;
       confirmed: boolean;
+      pinnedContext?: ExecutionContextRef;
+      pinnedPartition?: StoragePartitionState;
     }
   | { type: "INSPECT_PWA_SUMMARY"; tabId: number; origin: string }
   | { type: "INSPECT_AI_ARTIFACTS"; tabId: number; origin: string }
@@ -220,7 +271,25 @@ export type FrilDiskRequest =
       kinds: CleanableStorageKind[];
       selectedPaths?: string[];
       includeSensitive?: boolean;
+      maxOpfsEntries?: number;
       requestId?: string;
+    }
+  | {
+      type: "START_SNAPSHOT_EXPORT_SESSION";
+      tabId: number;
+      origin: string;
+      kinds: CleanableStorageKind[];
+      includeSensitive?: boolean;
+      maxOpfsEntries?: number;
+      maxTotalBytes?: number;
+    }
+  | {
+      type: "NEXT_SNAPSHOT_EXPORT_CHUNK";
+      sessionId: string;
+    }
+  | {
+      type: "CLOSE_SNAPSHOT_EXPORT_SESSION";
+      sessionId: string;
     }
   | { type: "DELETE_SNAPSHOT"; snapshotId: string }
   | {
@@ -230,6 +299,24 @@ export type FrilDiskRequest =
       manifest: SnapshotManifest;
       conflictPolicy: RestoreConflictPolicy;
       payloads: Record<string, string>;
+    }
+  | {
+      type: "START_RESTORE_STAGING";
+      tabId: number;
+      origin: string;
+      manifest: SnapshotManifest;
+      conflictPolicy: RestoreConflictPolicy;
+    }
+  | {
+      type: "APPEND_RESTORE_CHUNK";
+      sessionId: string;
+      archivePath: string;
+      base64: string;
+      done: boolean;
+    }
+  | {
+      type: "FINALIZE_RESTORE_PLAN";
+      sessionId: string;
     }
   | {
       type: "EXECUTE_RESTORE_PLAN";
@@ -279,6 +366,7 @@ export interface OpfsChunkResponse {
   path: string;
   offset: number;
   totalBytes: number;
+  lastModified?: number | null;
   base64: string;
   done: boolean;
 }
@@ -320,6 +408,40 @@ export interface FullSnapshotExportBundle {
   filesBase64: Record<string, string>;
 }
 
+export interface InspectorContextResponse {
+  origin: string;
+  context: ExecutionContextRef;
+  partition: StoragePartitionState;
+}
+
+export interface OpfsReadSessionStartResponse {
+  sessionId: string;
+  path: string;
+  totalBytes: number;
+  lastModified: number | null;
+  context: ExecutionContextRef;
+}
+
+export type SnapshotExportChunkEvent =
+  | {
+      event: "entry-chunk";
+      archivePath: string;
+      base64: string;
+      entryDone: boolean;
+      bytesExported: number;
+      entriesCompleted: number;
+    }
+  | {
+      event: "manifest";
+      manifest: SnapshotManifest;
+      done: true;
+    }
+  | {
+      event: "cancelled";
+      manifest: SnapshotManifest;
+      done: true;
+    };
+
 export type ResponseTypeMap = {
   PING: { pong: true; version: string };
   GET_STATE: ExtensionOverviewState;
@@ -338,12 +460,17 @@ export type ResponseTypeMap = {
   GET_CLEANUP_LOGS: CleanupLogEntry[];
   GET_ACTIVITY_SAMPLES: ActivitySample[];
   CLEAR_HISTORY: { cleared: true };
+  RESOLVE_INSPECTOR_CONTEXT: InspectorContextResponse;
+  START_OPFS_READ_SESSION: OpfsReadSessionStartResponse;
+  READ_OPFS_SESSION_CHUNK: OpfsChunkResponse;
+  CLOSE_OPFS_READ_SESSION: { closed: true };
   INSPECT_OPFS_LIST: OpfsEntry[];
   INSPECT_OPFS_PREVIEW: OpfsPreviewResult;
   INSPECT_OPFS_READ_CHUNK: OpfsChunkResponse;
   INSPECT_OPFS_HASH: { path: string; sha256: string; bytes: number };
   INSPECT_OPFS_DELETE: { deleted: true; path: string };
   INSPECT_OPFS_LIST_ALL: OpfsEntry[];
+  INSPECT_OPFS_TRAVERSE: OpfsTraversalResult;
   INSPECT_IDB_DATABASES: IndexedDbInfo[];
   INSPECT_IDB_RECORDS: IdBRecordsPage;
   INSPECT_IDB_PUT_RECORD: { updated: true };
@@ -364,8 +491,26 @@ export type ResponseTypeMap = {
   LIST_SNAPSHOTS: SnapshotManifest[];
   CREATE_METADATA_SNAPSHOT: SnapshotManifest;
   EXPORT_FULL_SNAPSHOT_DATA: FullSnapshotExportBundle;
+  START_SNAPSHOT_EXPORT_SESSION: {
+    sessionId: string;
+    origin: string;
+    context: ExecutionContextRef;
+  };
+  NEXT_SNAPSHOT_EXPORT_CHUNK: SnapshotExportChunkEvent;
+  CLOSE_SNAPSHOT_EXPORT_SESSION: { closed: true };
   DELETE_SNAPSHOT: { deleted: true };
   PREPARE_RESTORE_PLAN: RestorePlan;
+  START_RESTORE_STAGING: {
+    sessionId: string;
+    origin: string;
+    maxStagedBytes: number;
+  };
+  APPEND_RESTORE_CHUNK: {
+    archivePath: string;
+    stagedBytes: number;
+    totalStagedBytes: number;
+  };
+  FINALIZE_RESTORE_PLAN: RestorePlan;
   EXECUTE_RESTORE_PLAN: RestoreResult;
   LIST_RULES: StorageRule[];
   SAVE_RULE: StorageRule;

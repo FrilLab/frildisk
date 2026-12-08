@@ -95,6 +95,7 @@ export async function evaluateAllRules(
 
     for (const rule of rules) {
       if (!isRuleDueForEvaluation(rule, now, force)) continue;
+      const ruleRevAtStart = ctx.mutations.getRuleRevision();
 
       const decisions = evaluateStorageRule(rule, {
         records,
@@ -200,103 +201,130 @@ export async function evaluateAllRules(
           decision.outcome === "auto-cleaned-cache" &&
           isRuleSafeForAutoCleanup(rule)
         ) {
-          // Route strictly through the shared Safe Cleanup Engine & verified document boundary!
-          const openTab = openTabs.find(
-            (t) => originsEqual(t.origin, decision.origin) && !t.incognito,
+          // Re-verify rule was not deleted/disabled/modified during evaluation!
+          const liveRulesBeforeExec = await ctx.store.getRules();
+          const liveRuleBeforeExec = liveRulesBeforeExec.find(
+            (r) => r.id === rule.id,
           );
-          const hasPerm = await ctx.permissions.hasOriginPermission(
-            decision.origin,
-          );
-          if (!openTab || !hasPerm) {
-            finalOutcome = "skipped-permission";
+          const freshSettings = await loadSettings();
+          if (
+            !liveRuleBeforeExec ||
+            !liveRuleBeforeExec.enabled ||
+            !isRuleSafeForAutoCleanup(liveRuleBeforeExec) ||
+            liveRuleBeforeExec.originPattern !== rule.originPattern
+          ) {
+            finalOutcome = "blocked-unsafe";
             finalDetails =
-              "Auto cache cleanup requires an open authorized tab with verified document scope.";
+              "Rule was modified, disabled, or deleted during evaluation; auto-cleanup aborted.";
           } else {
-            try {
-              const verified = await ctx.execution.resolveDocumentContext(
-                openTab.tabId,
-                decision.origin,
-              );
-              const rec = records.find((r) =>
-                originsEqual(r.origin, decision.origin),
-              );
-              const plan = buildCleanupPlan({
-                origin: verified.origin,
-                mode: "cache-cleanup",
-                requestedTargets: ["cache-storage"],
-                context: verified.context,
-                partition: verified.partition,
-                measurement: rec?.measurement ?? null,
-                protectedOrigins: settings.protectedOrigins,
-              });
-              const beforeBytes = primaryDisplayBytes(rec?.measurement).bytes;
-              const result = await runSafeCleanupPipeline({
-                plan,
-                protectedOrigins: settings.protectedOrigins,
-                hasPermission: hasPerm,
-                liveUrl: verified.origin,
-                liveDocumentId: verified.context.documentId,
-                liveTabId: verified.context.tabId,
-                userConfirmed: rule.autoCleanupOptIn,
-                riskAcknowledged: false,
-                beforeBytes,
-                executeTargets: async (origin, targets) =>
-                  ctx.execution.execute({
-                    tabId: verified.context.tabId,
-                    expectedOrigin: origin,
-                    operationClass: "destructive",
-                    pinnedContext: verified.context,
-                    pinnedPartition: verified.partition,
-                    func: pageExecuteScopedCleanup,
-                    args: [origin, targets],
-                  }),
-                remeasureAfter: async () => {
-                  const rescanned = await ctx.scanner.scanTab({
-                    id: verified.context.tabId,
-                    url: verified.origin,
-                    incognito: false,
-                  });
-                  return primaryDisplayBytes(rescanned.measurement).bytes;
-                },
-              });
+            // Route strictly through the shared Safe Cleanup Engine, shared Mutation Coordinator & verified document boundary!
+            const openTab = openTabs.find(
+              (t) => originsEqual(t.origin, decision.origin) && !t.incognito,
+            );
+            const hasPerm = await ctx.permissions.hasOriginPermission(
+              decision.origin,
+            );
+            if (!openTab || !hasPerm) {
+              finalOutcome = "skipped-permission";
+              finalDetails =
+                "Auto cache cleanup requires an open authorized tab with verified document scope.";
+            } else {
+              try {
+                const verified = await ctx.execution.resolveDocumentContext(
+                  openTab.tabId,
+                  decision.origin,
+                );
+                const result = await ctx.mutations.withMutationLock(
+                  verified.origin,
+                  verified.partition,
+                  `auto-cleanup:${rule.id}`,
+                  async () => {
+                    const rec = records.find((r) =>
+                      originsEqual(r.origin, decision.origin),
+                    );
+                    const plan = buildCleanupPlan({
+                      origin: verified.origin,
+                      mode: "cache-cleanup",
+                      requestedTargets: ["cache-storage"],
+                      context: verified.context,
+                      partition: verified.partition,
+                      measurement: rec?.measurement ?? null,
+                      protectedOrigins: freshSettings.protectedOrigins,
+                    });
+                    const beforeBytes = primaryDisplayBytes(
+                      rec?.measurement,
+                    ).bytes;
+                    const execRes = await runSafeCleanupPipeline({
+                      plan,
+                      protectedOrigins: freshSettings.protectedOrigins,
+                      hasPermission: hasPerm,
+                      liveUrl: verified.origin,
+                      liveDocumentId: verified.context.documentId,
+                      liveTabId: verified.context.tabId,
+                      userConfirmed: liveRuleBeforeExec.autoCleanupOptIn,
+                      riskAcknowledged: false,
+                      beforeBytes,
+                      executeTargets: async (origin, targets) =>
+                        ctx.execution.execute({
+                          tabId: verified.context.tabId,
+                          expectedOrigin: origin,
+                          operationClass: "destructive",
+                          pinnedContext: verified.context,
+                          pinnedPartition: verified.partition,
+                          func: pageExecuteScopedCleanup,
+                          args: [origin, targets],
+                        }),
+                      remeasureAfter: async () => {
+                        const rescanned = await ctx.scanner.scanTab({
+                          id: verified.context.tabId,
+                          url: verified.origin,
+                          incognito: false,
+                        });
+                        return primaryDisplayBytes(rescanned.measurement).bytes;
+                      },
+                    });
 
-              await ctx.store.appendCleanupLog({
-                id: `clog-rule-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                planId: plan.id,
-                origin: plan.origin,
-                mode: "cache-cleanup",
-                targets: ["cache-storage"],
-                executedAt: result.finishedAt,
-                status: result.status,
-                beforeBytes: result.beforeBytes,
-                afterBytes: result.afterBytes,
-                reclaimedBytes: result.estimatedUsageDeltaBytes,
-                failedTargets: result.targetResults
-                  .filter((tr) => tr.status !== "deleted")
-                  .map((tr) => tr.kind),
-              });
+                    await ctx.store.appendCleanupLog({
+                      id: `clog-rule-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                      planId: plan.id,
+                      origin: plan.origin,
+                      mode: "cache-cleanup",
+                      targets: ["cache-storage"],
+                      executedAt: execRes.finishedAt,
+                      status: execRes.status,
+                      beforeBytes: execRes.beforeBytes,
+                      afterBytes: execRes.afterBytes,
+                      reclaimedBytes: execRes.estimatedUsageDeltaBytes,
+                      failedTargets: execRes.targetResults
+                        .filter((tr) => tr.status !== "deleted")
+                        .map((tr) => tr.kind),
+                    });
+                    return execRes;
+                  },
+                );
 
-              if (result.status === "completed") {
-                triggered = true;
-                if (decision.dedupeKey) {
-                  dedupeMap = recordOriginDedupeKey(
-                    dedupeMap,
-                    decision.origin,
-                    decision.dedupeKey,
-                  );
+                if (result.status === "completed") {
+                  triggered = true;
+                  if (decision.dedupeKey) {
+                    dedupeMap = recordOriginDedupeKey(
+                      dedupeMap,
+                      decision.origin,
+                      decision.dedupeKey,
+                    );
+                  }
+                  finalDetails =
+                    "Executed opted-in document-scoped Cache Storage cleanup via Safe Cleanup Engine (cookies preserved).";
+                } else {
+                  finalOutcome =
+                    result.status === "blocked" ? "blocked-unsafe" : "error";
+                  finalDetails =
+                    result.error?.message ??
+                    `Cache cleanup finished with status: ${result.status}.`;
                 }
-                finalDetails =
-                  "Executed opted-in document-scoped Cache Storage cleanup via Safe Cleanup Engine (cookies preserved).";
-              } else {
-                finalOutcome =
-                  result.status === "blocked" ? "blocked-unsafe" : "error";
-                finalDetails =
-                  result.error?.message ??
-                  `Cache cleanup finished with status: ${result.status}.`;
+              } catch (err) {
+                finalOutcome = "error";
+                finalDetails = err instanceof Error ? err.message : String(err);
               }
-            } catch (err) {
-              finalOutcome = "error";
-              finalDetails = err instanceof Error ? err.message : String(err);
             }
           }
         }
@@ -315,16 +343,18 @@ export async function evaluateAllRules(
         logs.push(logEntry);
       }
 
-      // Reload rule before persisting so concurrent edits aren't silently clobbered
-      const latestRules = await ctx.store.getRules();
-      const latestRule = latestRules.find((r) => r.id === rule.id);
-      if (latestRule) {
-        await ctx.store.putRule({
-          ...latestRule,
-          lastEvaluatedAt: now,
-          ...(triggered ? { lastTriggeredAt: now } : {}),
-          lastDedupeByOrigin: dedupeMap,
-        });
+      // Never resurrect a deleted rule or overwrite a rule modified concurrently during evaluation
+      if (ctx.mutations.getRuleRevision() === ruleRevAtStart) {
+        const latestRules = await ctx.store.getRules();
+        const latestRule = latestRules.find((r) => r.id === rule.id);
+        if (latestRule) {
+          await ctx.store.putRule({
+            ...latestRule,
+            lastEvaluatedAt: now,
+            ...(triggered ? { lastTriggeredAt: now } : {}),
+            lastDedupeByOrigin: dedupeMap,
+          });
+        }
       }
     }
 
@@ -366,12 +396,14 @@ export async function handleRulesMessage(
         originPattern: validation.normalizedOriginPattern,
         excludeProtected: true,
       };
+      ctx.mutations.bumpRuleRevision();
       await ctx.store.putRule(sanitized);
       await ctx.syncRulesAlarm();
       return ok(sanitized);
     }
 
     case "DELETE_RULE":
+      ctx.mutations.bumpRuleRevision();
       await ctx.store.deleteRule(request.ruleId);
       await ctx.syncRulesAlarm();
       return ok({ deleted: true });

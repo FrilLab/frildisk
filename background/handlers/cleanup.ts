@@ -51,14 +51,13 @@ export async function handleCleanupMessage(
         });
       }
 
-      const lockKey = `cleanup:${plan.origin}`;
-      if (!ctx.operations.acquireLock(lockKey)) {
-        return fail({
-          code: "EXECUTION_FAILED",
-          message: `Another cleanup operation is already running for ${plan.origin}.`,
-          recoverable: true,
-          origin: plan.origin,
-        });
+      const lock = ctx.mutations.acquireMutation(
+        plan.origin,
+        plan.partition,
+        `cleanup:${plan.id}`,
+      );
+      if (!lock.ok) {
+        return fail(lock.error);
       }
 
       try {
@@ -140,7 +139,7 @@ export async function handleCleanupMessage(
 
         return ok(result);
       } finally {
-        ctx.operations.releaseLock(lockKey);
+        lock.handle.release();
       }
     }
 
