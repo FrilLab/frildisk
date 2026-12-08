@@ -24,10 +24,8 @@ import {
   MemoryFrilDiskStore,
   selectHistoryIdsToPrune,
 } from "../core/persistence/db";
-import {
-  decodeStructuredValue,
-  encodeStructuredValue,
-} from "../core/storage/structured-clone";
+import { decodeStructuredValue } from "../core/storage/structured-clone";
+import { encodeStructuredValue } from "../core/storage/structured-clone-preview";
 import type { OriginScanRecord } from "../core/storage/types";
 
 describe("read-only SQLite inspector against real SQLite3 files", () => {
@@ -179,7 +177,7 @@ describe("structured clone encoding, duplicates, rules, history & i18n", () => {
 
     const safeCacheRule = createDefaultRule({
       name: "Opt-in Cache Rule",
-      originPattern: "*",
+      originPattern: "http://localhost:4173",
       category: "cache-storage",
       thresholdBytes: 100_000,
       action: "auto-cache-cleanup",

@@ -254,6 +254,7 @@ export type CleanupMode = "cache-cleanup" | "selective-cleanup" | "site-reset";
 export type CleanupPlan = Readonly<{
   id: string;
   createdAt: number;
+  expiresAt: number;
   origin: string;
   mode: CleanupMode;
   targets: readonly CleanableStorageKind[];
@@ -280,8 +281,17 @@ export type CleanupPlan = Readonly<{
 
 export type CleanupTargetResult = Readonly<{
   kind: CleanableStorageKind;
-  status: "deleted" | "partial" | "skipped" | "failed" | "unsupported";
+  status:
+    | "deleted"
+    | "partial"
+    | "skipped"
+    | "failed"
+    | "unsupported"
+    | "pending";
   itemsRemoved: number | null;
+  logicalRemovedBytes?: number | null;
+  /** True when a blocked IndexedDB deleteDatabase() remains queued by the browser after open connections close. */
+  pendingBrowserDeletion?: boolean;
   error?: StorageError;
 }>;
 
@@ -295,7 +305,14 @@ export type CleanupResult = Readonly<{
   targetResults: readonly CleanupTargetResult[];
   beforeBytes: number | null;
   afterBytes: number | null;
+  /** Difference in browser storage estimates (never guaranteed physical disk bytes). */
+  estimatedUsageDeltaBytes: number | null;
+  /** Backwards-compatible alias for estimatedUsageDeltaBytes. */
   reclaimedBytes: number | null;
+  /** Sum of logical payload bytes explicitly removed where known. */
+  logicalRemovedBytes: number | null;
+  /** Physical disk recovery cannot be directly verified by browser extensions. */
+  physicalDiskRecovery: "unknown";
   cookiesPreserved: true;
   error?: StorageError;
 }>;
@@ -336,6 +353,15 @@ export type OpfsEntry = Readonly<{
   bytes: number | null;
   lastModified: number | null;
   mimeType: string | null;
+}>;
+
+export type OpfsTraversalResult = Readonly<{
+  entries: readonly OpfsEntry[];
+  complete: boolean;
+  nextOffset: number | null;
+  truncatedReason: "budget-exhausted" | "cancelled" | "directory-error" | null;
+  omittedEntries: readonly SnapshotOmittedEntry[];
+  totalVisited: number;
 }>;
 
 export type OpfsPreviewResult = Readonly<{
@@ -397,11 +423,20 @@ export type CacheEntryInfo = Readonly<{
   contentType: string | null;
   contentLength: number | null;
   headers: readonly { name: string; value: string; redacted: boolean }[];
+  entryIndex?: number;
+  vary?: string | null;
+  requestHeaders?: readonly {
+    name: string;
+    value: string;
+    redacted: boolean;
+  }[];
+  hasSensitiveQueryParams?: boolean;
 }>;
 
 export type WebStorageItem = Readonly<{
   key: string;
-  value: string;
+  /** Raw value is omitted (undefined) when sensitive and not explicitly revealed. */
+  value?: string;
   redactedValue: string;
   isSensitive: boolean;
   logicalBytes: number;
@@ -460,6 +495,8 @@ export type SqliteTableInfo = Readonly<{
   sql: string;
   columns: readonly SqliteColumnInfo[];
   indexes: readonly { name: string; sql: string }[];
+  withoutRowId?: boolean;
+  unsupportedReason?: string;
 }>;
 
 export type SqliteInspectSummary = Readonly<{
@@ -502,11 +539,39 @@ export type SnapshotManifestEntry = Readonly<{
   metadata?: Record<string, string | number | boolean | null>;
 }>;
 
+export type SnapshotOmittedEntry = Readonly<{
+  kind: CleanableStorageKind;
+  path: string;
+  reason:
+    | "opaque-response-unreadable"
+    | "sensitive-excluded-by-default"
+    | "unsupported-value"
+    | "unsupported-value-type"
+    | "vary-wildcard-unsupported"
+    | "vary-header-unreconstructable"
+    | "traversal-budget-exhausted"
+    | "file-changed-during-export"
+    | "budget-exceeded"
+    | "read-failed"
+    | "locked-file"
+    | "aborted";
+  detail: string;
+}>;
+
+export type SnapshotCounts = Readonly<{
+  selected: number;
+  exported: number;
+  skipped: number;
+  failed: number;
+  unsupported: number;
+}>;
+
 export type SnapshotManifest = Readonly<{
   schemaVersion: "1.0.0";
   id: string;
   mode: SnapshotMode;
   restorable: boolean;
+  completeness: "complete" | "partial";
   createdAt: number;
   extensionVersion: string;
   origin: string;
@@ -514,6 +579,11 @@ export type SnapshotManifest = Readonly<{
   includedKinds: readonly CleanableStorageKind[];
   totalEntries: number;
   totalMeasuredBytes: number | null;
+  selectedBytes?: number | null;
+  exportedBytes?: number | null;
+  counts?: SnapshotCounts;
+  omittedEntries?: readonly SnapshotOmittedEntry[];
+  sensitiveIncluded?: boolean;
   cookiesExcluded: true;
   sensitiveContentWarning: string;
   entries: readonly SnapshotManifestEntry[];
@@ -557,11 +627,15 @@ export type RestorePlanItem = Readonly<{
 
 export type RestorePlan = Readonly<{
   id: string;
+  createdAt: number;
+  expiresAt: number;
   snapshotId: string;
   origin: string;
   targetOrigin: string;
+  context?: ExecutionContextRef;
   partition: StoragePartitionState;
   conflictPolicy: RestoreConflictPolicy;
+  requiresOverwriteAcknowledgement: boolean;
   items: readonly RestorePlanItem[];
   totalRestoreBytes: number;
   atomicGuaranteed: false;
@@ -580,8 +654,14 @@ export type RestoreResult = Readonly<{
   finishedAt: number;
   status: "completed" | "partial" | "failed" | "blocked";
   restoredCount: number;
+  restoredFiles?: number;
+  restoredRecords?: number;
+  restoredWebStorage?: number;
+  restoredCacheEntries?: number;
   skippedCount: number;
   failedCount: number;
+  unsupportedCount?: number;
+  partialStores?: readonly string[];
   errors: readonly StorageError[];
 }>;
 
@@ -613,6 +693,8 @@ export type StorageRule = Readonly<{
   lastEvaluatedAt: number | null;
   lastTriggeredAt: number | null;
   lastDedupeKey?: string;
+  /** Bounded per-origin deduplication keys so multi-origin rules never collide. */
+  lastDedupeByOrigin?: Readonly<Record<string, string>>;
 }>;
 
 export type RuleExecutionRecord = Readonly<{

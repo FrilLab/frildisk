@@ -474,15 +474,17 @@ export class ReadOnlySqliteDatabase {
     );
     let nextOverflow = pView.getUint32(localStart + localSize, false);
     let hops = 0;
+    const visitedOverflow = new Set<number>();
 
     while (nextOverflow !== 0 && written < totalPayloadSize) {
       hops += 1;
-      if (hops > MAX_OVERFLOW_CHAIN) {
+      if (hops > MAX_OVERFLOW_CHAIN || visitedOverflow.has(nextOverflow)) {
         throw makeError(
           "MALFORMED_DATA",
-          "SQLite overflow chain exceeded safety limit.",
+          "SQLite overflow chain cycle or safety limit exceeded.",
         );
       }
+      visitedOverflow.add(nextOverflow);
       const ovPage = this.getPageSlice(nextOverflow);
       const ovView = new DataView(
         ovPage.buffer,
@@ -594,16 +596,27 @@ export class ReadOnlySqliteDatabase {
       return true;
     });
 
-    return rawTables.map((t) => ({
-      name: t.name,
-      type: t.type,
-      rootPage: t.rootPage,
-      sql: t.sql,
-      columns: parseCreateTableColumns(t.sql),
-      indexes: rawIndexes
-        .filter((idx) => idx.tableName === t.name)
-        .map((idx) => ({ name: idx.name, sql: idx.sql })),
-    }));
+    return rawTables.map((t) => {
+      const withoutRowId = /\bWITHOUT\s+ROWID\b/i.test(t.sql);
+      const isVirtual = /\bCREATE\s+VIRTUAL\s+TABLE\b/i.test(t.sql);
+      const unsupportedReason = withoutRowId
+        ? "WITHOUT ROWID tables use index B-trees and are not yet supported by the read-only B-tree row reader (schema & DDL shown above)."
+        : isVirtual
+          ? "Virtual tables require executable SQLite extensions and are intentionally disabled in read-only mode."
+          : undefined;
+      return {
+        name: t.name,
+        type: t.type,
+        rootPage: t.rootPage,
+        sql: t.sql,
+        columns: parseCreateTableColumns(t.sql),
+        indexes: rawIndexes
+          .filter((idx) => idx.tableName === t.name)
+          .map((idx) => ({ name: idx.name, sql: idx.sql })),
+        ...(withoutRowId ? { withoutRowId: true } : {}),
+        ...(unsupportedReason ? { unsupportedReason } : {}),
+      };
+    });
   }
 
   /**
@@ -621,8 +634,17 @@ export class ReadOnlySqliteDatabase {
     const table = this.tables.find(
       (t) => t.name === tableName && t.type === "table",
     );
-    if (!table || table.rootPage < 1) {
+    if (!table) {
       throw makeError("NOT_FOUND", `Table "${tableName}" not found.`);
+    }
+    if (table.unsupportedReason) {
+      throw makeError("UNSUPPORTED_CAPABILITY", table.unsupportedReason);
+    }
+    if (table.rootPage < 1) {
+      throw makeError(
+        "NOT_FOUND",
+        `Table "${tableName}" has no readable root page.`,
+      );
     }
 
     const offset = Math.max(0, options?.offset ?? 0);

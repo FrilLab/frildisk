@@ -1,15 +1,15 @@
 import { Shield, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { listCapabilities } from "../../core/capabilities/matrix";
-import { getMessages } from "../../core/i18n";
-import { canonicalOrigin } from "../../core/storage/origin";
+import { listCapabilities } from "../../../core/capabilities/matrix";
+import { getMessages } from "../../../core/i18n";
+import { canonicalOrigin } from "../../../core/storage/origin";
 import type {
   ByteUnitSystem,
   FrilDiskSettings,
   LocaleCode,
   ThemePreference,
-} from "../../core/storage/types";
-import { sendRequest } from "../../core/transport/protocol";
+} from "../../../core/storage/types";
+import { sendRequest } from "../../../core/transport/protocol";
 import {
   Badge,
   Button,
@@ -18,7 +18,7 @@ import {
   Input,
   Select,
   Switch,
-} from "../../ui/components/primitives";
+} from "../../components/primitives";
 
 export function SettingsView({
   settings,
@@ -258,7 +258,8 @@ export function SettingsView({
         </div>
         <p className="text-[11px] fd-text-muted">
           Protected origins are enforced in FrilDisk&apos;s core execution layer
-          — cleanup plans, inspector deletions, and storage rules are blocked.
+          — cleanup plans, inspector deletions, restore writes, and storage
+          rules are blocked.
         </p>
         <div className="flex gap-2">
           <Input
@@ -303,7 +304,7 @@ export function SettingsView({
         )}
       </Card>
 
-      {/* Explicit Capability Matrix */}
+      {/* Capability Matrix */}
       <Card className="space-y-2">
         <h3 className="text-xs font-semibold">
           Browser Storage Capability Matrix

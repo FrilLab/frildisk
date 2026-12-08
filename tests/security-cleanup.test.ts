@@ -192,7 +192,7 @@ describe("security boundaries & fail-closed cleanup", () => {
       liveDocumentId: "doc-abc",
       liveTabId: 42,
       userConfirmed: true,
-      riskAcknowledged: false,
+      riskAcknowledged: true,
       beforeBytes: 2_000_000,
       executeTargets: async () => [
         { kind: "cache-storage", status: "deleted", itemsRemoved: 2 },

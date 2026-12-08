@@ -196,13 +196,28 @@ export function validateCleanupSafety(params: {
     };
   }
 
-  if (plan.status === "invalidated") {
+  if (plan.status === "invalidated" || plan.status === "executed") {
     return {
       ok: false,
       error: {
         code: "STALE_DOCUMENT",
         message:
-          plan.invalidationReason ?? "Cleanup plan has been invalidated.",
+          plan.invalidationReason ??
+          (plan.status === "executed"
+            ? "Cleanup plan has already been executed (single-use)."
+            : "Cleanup plan has been invalidated."),
+        recoverable: true,
+        origin: canonical,
+      },
+    };
+  }
+
+  if (Date.now() > plan.expiresAt) {
+    return {
+      ok: false,
+      error: {
+        code: "STALE_DOCUMENT",
+        message: "Cleanup plan expired before execution. Create a fresh plan.",
         recoverable: true,
         origin: canonical,
       },

@@ -1,12 +1,28 @@
-import { sanitizeRelativePath } from "../security/guard";
+import { sanitizeRelativePath, validateDocumentScope } from "../security/guard";
 import { canonicalOrigin, originsEqual } from "../storage/origin";
 import type {
+  ExecutionContextRef,
   RestoreConflictPolicy,
   RestorePlan,
   RestorePlanItem,
   SnapshotManifest,
+  StorageError,
   StoragePartitionState,
 } from "../storage/types";
+import { validateSnapshotManifest } from "./manifest";
+
+export const RESTORE_PLAN_TTL_MS = 5 * 60_000;
+
+/**
+ * Only OPFS files and Local/Session Storage keys have safe, well-defined collision-free
+ * rename semantics. IndexedDB records (schema keyPaths/indexes) and Cache Storage variants
+ * MUST NEVER silently treat `rename` as `replace`.
+ */
+export function supportsRenameConflictPolicy(kind: string): boolean {
+  return (
+    kind === "opfs" || kind === "local-storage" || kind === "session-storage"
+  );
+}
 
 function renameWithSuffix(path: string, kind: string): string {
   const suffix = `restored-${Date.now().toString(36)}`;
@@ -20,32 +36,41 @@ function renameWithSuffix(path: string, kind: string): string {
     }
     return `${dir}${file}.${suffix}`;
   }
-  return `${path} (${suffix})`;
+  return `${path}.${suffix}`;
 }
 
 /**
- * Dry-run & plan selective restoration from a verified Full Snapshot.
+ * Dry-run & plan selective restoration from a validated Full Snapshot.
  *
  * Enforces:
+ * - Runtime manifest schema validation.
  * - Metadata snapshots are NEVER restorable.
- * - Cross-origin restoration is rejected by default.
+ * - Cross-origin restoration is rejected.
  * - Unknown / third-party partitions fail closed.
- * - Protected origins block destructive overwrite (`replace`).
+ * - Protected origins block ALL writes consistently.
  * - Explicitly reports atomicGuaranteed=false and rollbackGuaranteed=false.
  */
 export function buildRestorePlan(params: {
   manifest: SnapshotManifest;
   targetOrigin: string;
+  context?: ExecutionContextRef;
   partition: StoragePartitionState;
   existingPaths: ReadonlySet<string>;
   conflictPolicy: RestoreConflictPolicy;
   protectedOrigins: readonly string[];
+  now?: number;
 }): RestorePlan {
+  const now = params.now ?? Date.now();
   const validationErrors: string[] = [];
   const warnings: string[] = [
     "Restoration is not atomic and rollback is not guaranteed if an individual entry fails mid-restore.",
     "Cookies, Service Workers, HTTP Cache, and active in-memory application state are not restored.",
   ];
+
+  const manifestValidation = validateSnapshotManifest(params.manifest);
+  if (!manifestValidation.valid) {
+    validationErrors.push(...manifestValidation.errors);
+  }
 
   const targetCanonical = canonicalOrigin(params.targetOrigin);
   if (!targetCanonical) {
@@ -55,6 +80,12 @@ export function buildRestorePlan(params: {
   if (params.manifest.mode !== "full" || !params.manifest.restorable) {
     validationErrors.push(
       "This is a Metadata Snapshot and cannot be restored. Only verified Full Snapshots support restoration.",
+    );
+  }
+
+  if (params.manifest.completeness === "partial") {
+    warnings.push(
+      "This is a Partial Snapshot; some entries were omitted during export and will not be restored.",
     );
   }
 
@@ -73,13 +104,34 @@ export function buildRestorePlan(params: {
     );
   }
 
+  if (params.context && !params.context.documentId) {
+    validationErrors.push(
+      "Target document identity could not be verified. Refresh the tab before planning restore.",
+    );
+  }
+
   const isProtected =
     targetCanonical !== null &&
     params.protectedOrigins.some((p) => originsEqual(p, targetCanonical));
-  if (isProtected && params.conflictPolicy === "replace") {
+  if (isProtected) {
     validationErrors.push(
-      "Target origin is protected. Overwriting existing entries with 'replace' is blocked; choose 'skip' or 'rename' or remove protection.",
+      "Target origin is protected. Remove protection in Settings before restoring data to this origin.",
     );
+  }
+
+  if (params.conflictPolicy === "rename") {
+    const unsupportedKinds = Array.from(
+      new Set(
+        params.manifest.entries
+          .filter((e) => !supportsRenameConflictPolicy(e.kind))
+          .map((e) => e.kind),
+      ),
+    );
+    if (unsupportedKinds.length > 0) {
+      validationErrors.push(
+        `Conflict policy 'rename' is not supported for ${unsupportedKinds.join(", ")} entries. Select 'skip' or 'replace' instead.`,
+      );
+    }
   }
 
   const items: RestorePlanItem[] = [];
@@ -90,9 +142,9 @@ export function buildRestorePlan(params: {
       validationErrors.push(`Unsafe OPFS path rejected: ${entry.path}`);
       continue;
     }
-    if (!entry.archivePath) {
+    if (!entry.archivePath || !entry.sha256) {
       warnings.push(
-        `Entry "${entry.path}" (${entry.kind}) has no payload in archive and will be skipped.`,
+        `Entry "${entry.path}" (${entry.kind}) lacks verified archive payload/hash and will be skipped.`,
       );
       items.push({
         entry,
@@ -126,12 +178,16 @@ export function buildRestorePlan(params: {
   }
 
   return {
-    id: `restore-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    id: `restore-${crypto.randomUUID()}`,
+    createdAt: now,
+    expiresAt: now + RESTORE_PLAN_TTL_MS,
     snapshotId: params.manifest.id,
     origin: params.manifest.origin,
     targetOrigin: targetCanonical ?? params.targetOrigin,
+    ...(params.context ? { context: params.context } : {}),
     partition: params.partition,
     conflictPolicy: params.conflictPolicy,
+    requiresOverwriteAcknowledgement: params.conflictPolicy === "replace",
     items,
     totalRestoreBytes,
     atomicGuaranteed: false,
@@ -141,4 +197,121 @@ export function buildRestorePlan(params: {
     valid: validationErrors.length === 0,
     validationErrors,
   };
+}
+
+/**
+ * Core pre-execution revalidation gate for a background-owned RestorePlan.
+ * Rejects expired plans, unconfirmed runs, unacknowledged overwrites,
+ * newly-protected origins, revoked permissions, and navigated/reloaded documents.
+ */
+export function revalidateRestoreExecution(params: {
+  plan: RestorePlan;
+  userConfirmed: boolean;
+  overwriteRiskAcknowledged: boolean;
+  protectedOrigins: readonly string[];
+  hasPermission: boolean;
+  liveUrl: string | undefined;
+  liveTabId?: number;
+  liveDocumentId?: string;
+  now?: number;
+}): { ok: true } | { ok: false; error: StorageError } {
+  const now = params.now ?? Date.now();
+  const { plan } = params;
+
+  if (!plan.valid) {
+    return {
+      ok: false,
+      error: {
+        code: "UNSUPPORTED_SCOPE",
+        message: plan.validationErrors.join("; ") || "Restore plan is invalid.",
+        recoverable: false,
+        origin: plan.targetOrigin,
+      },
+    };
+  }
+
+  if (now > plan.expiresAt) {
+    return {
+      ok: false,
+      error: {
+        code: "STALE_DOCUMENT",
+        message: "Restore plan expired before execution. Re-run Dry Run Plan.",
+        recoverable: true,
+        origin: plan.targetOrigin,
+      },
+    };
+  }
+
+  if (!params.userConfirmed) {
+    return {
+      ok: false,
+      error: {
+        code: "UNSUPPORTED_SCOPE",
+        message: "Explicit user confirmation is required before restoration.",
+        recoverable: true,
+        origin: plan.targetOrigin,
+      },
+    };
+  }
+
+  if (
+    plan.requiresOverwriteAcknowledgement &&
+    !params.overwriteRiskAcknowledged
+  ) {
+    return {
+      ok: false,
+      error: {
+        code: "UNSUPPORTED_SCOPE",
+        message:
+          "Conflict policy 'replace' requires explicit overwrite risk acknowledgement.",
+        recoverable: true,
+        origin: plan.targetOrigin,
+      },
+    };
+  }
+
+  if (params.protectedOrigins.some((p) => originsEqual(p, plan.targetOrigin))) {
+    return {
+      ok: false,
+      error: {
+        code: "PROTECTED_ORIGIN",
+        message:
+          "Restore blocked: target origin is protected. Remove protection in Settings first.",
+        recoverable: false,
+        origin: plan.targetOrigin,
+      },
+    };
+  }
+
+  if (!params.hasPermission) {
+    return {
+      ok: false,
+      error: {
+        code: "PERMISSION_REVOKED",
+        message:
+          "Site access permission is missing or was revoked before restore.",
+        recoverable: true,
+        origin: plan.targetOrigin,
+      },
+    };
+  }
+
+  if (plan.context) {
+    return validateDocumentScope({
+      expectedOrigin: plan.targetOrigin,
+      actualUrl: params.liveUrl,
+      expectedContext: plan.context,
+      actualContext: {
+        ...(params.liveTabId !== undefined ? { tabId: params.liveTabId } : {}),
+        ...(params.liveDocumentId !== undefined
+          ? { documentId: params.liveDocumentId }
+          : {}),
+        frameId: plan.context.frameId,
+      },
+      partition: plan.partition,
+      requireFirstPartyForMutation: true,
+    });
+  }
+
+  return { ok: true };
 }

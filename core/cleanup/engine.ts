@@ -14,6 +14,8 @@ import type {
   StoragePartitionState,
 } from "../storage/types";
 
+export const CLEANUP_PLAN_TTL_MS = 5 * 60_000;
+
 export const SITE_RESET_TARGETS: readonly CleanableStorageKind[] = [
   "cache-storage",
   "indexeddb",
@@ -23,7 +25,7 @@ export const SITE_RESET_TARGETS: readonly CleanableStorageKind[] = [
 ];
 
 /**
- * Create a scoped, auditable CleanupPlan without executing any destructive action.
+ * Create a scoped, expiring, single-use CleanupPlan bound to a verified document context.
  * Enforces explicit disclosures (cookies preserved, login NOT guaranteed,
  * offline/unsaved data loss warnings, protected origin flag).
  */
@@ -35,7 +37,9 @@ export function buildCleanupPlan(params: {
   partition: StoragePartitionState;
   measurement: StorageMeasurement | null;
   protectedOrigins: readonly string[];
+  now?: number;
 }): CleanupPlan {
+  const now = params.now ?? Date.now();
   const canonical = canonicalOrigin(params.origin) ?? params.origin;
   const targets =
     params.mode === "cache-cleanup"
@@ -69,6 +73,10 @@ export function buildCleanupPlan(params: {
     (t) =>
       t === "local-storage" || t === "session-storage" || t === "indexeddb",
   );
+  const requiresRiskAck =
+    params.mode === "site-reset" ||
+    targets.includes("opfs") ||
+    targets.includes("indexeddb");
 
   let status: CleanupPlan["status"] = "ready";
   let invalidationReason: string | undefined;
@@ -81,14 +89,19 @@ export function buildCleanupPlan(params: {
     status = "invalidated";
     invalidationReason =
       "Storage partition identity is not verified first-party. Destructive operations fail closed.";
+  } else if (!params.context.documentId) {
+    status = "invalidated";
+    invalidationReason =
+      "Target document identity could not be verified. Refresh the tab and plan again.";
   } else if (targets.length === 0) {
     status = "invalidated";
     invalidationReason = "No verifiable storage targets selected.";
   }
 
   return {
-    id: `plan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    createdAt: Date.now(),
+    id: `plan-${crypto.randomUUID()}`,
+    createdAt: now,
+    expiresAt: now + CLEANUP_PLAN_TTL_MS,
     origin: canonical,
     mode: params.mode,
     targets,
@@ -104,7 +117,7 @@ export function buildCleanupPlan(params: {
       potentialUnsavedWorkLoss:
         includesSessionOrLocal || targets.includes("opfs"),
       potentialLogout: includesSessionOrLocal,
-      requiresRiskAcknowledgement: params.mode === "site-reset",
+      requiresRiskAcknowledgement: requiresRiskAck,
     },
     status,
     ...(invalidationReason ? { invalidationReason } : {}),
@@ -125,7 +138,9 @@ export function invalidateCleanupPlan(
 
 /**
  * Execute a CleanupPlan through the full Revalidate -> Execute -> Verify -> Report pipeline.
- * Always fails closed if safety validation fails.
+ * Always fails closed if safety validation fails, differentiates estimated usage delta
+ * from logical removed bytes and unknown physical disk recovery, and never reports
+ * pending/blocked deletions as completed.
  */
 export async function runSafeCleanupPipeline(params: {
   plan: CleanupPlan;
@@ -169,11 +184,15 @@ export async function runSafeCleanupPipeline(params: {
         kind,
         status: "skipped",
         itemsRemoved: null,
+        logicalRemovedBytes: null,
         error: safety.error,
       })),
       beforeBytes: params.beforeBytes,
       afterBytes: params.beforeBytes,
+      estimatedUsageDeltaBytes: null,
       reclaimedBytes: null,
+      logicalRemovedBytes: null,
+      physicalDiskRecovery: "unknown",
       cookiesPreserved: true,
       error: safety.error,
     };
@@ -184,22 +203,34 @@ export async function runSafeCleanupPipeline(params: {
       ...params.plan.targets,
     ]);
     const afterBytes = await params.remeasureAfter().catch(() => null);
-    const reclaimedBytes =
+    const estimatedUsageDeltaBytes =
       params.beforeBytes !== null && afterBytes !== null
         ? Math.max(0, params.beforeBytes - afterBytes)
         : null;
 
+    let logicalSum = 0;
+    let anyLogicalKnown = false;
+    for (const tr of targetResults) {
+      if (
+        tr.logicalRemovedBytes !== undefined &&
+        tr.logicalRemovedBytes !== null
+      ) {
+        logicalSum += tr.logicalRemovedBytes;
+        anyLogicalKnown = true;
+      }
+    }
+
     const failedCount = targetResults.filter(
       (r) => r.status === "failed" || r.status === "unsupported",
     ).length;
-    const partialCount = targetResults.filter(
-      (r) => r.status === "partial",
+    const partialOrPendingCount = targetResults.filter(
+      (r) => r.status === "partial" || r.status === "pending",
     ).length;
 
     const status: CleanupResult["status"] =
       failedCount === targetResults.length
         ? "failed"
-        : failedCount > 0 || partialCount > 0
+        : failedCount > 0 || partialOrPendingCount > 0
           ? "partial"
           : "completed";
 
@@ -213,7 +244,10 @@ export async function runSafeCleanupPipeline(params: {
       targetResults,
       beforeBytes: params.beforeBytes,
       afterBytes,
-      reclaimedBytes,
+      estimatedUsageDeltaBytes,
+      reclaimedBytes: estimatedUsageDeltaBytes,
+      logicalRemovedBytes: anyLogicalKnown ? logicalSum : null,
+      physicalDiskRecovery: "unknown",
       cookiesPreserved: true,
     };
   } catch (err) {
@@ -227,7 +261,10 @@ export async function runSafeCleanupPipeline(params: {
       targetResults: [],
       beforeBytes: params.beforeBytes,
       afterBytes: null,
+      estimatedUsageDeltaBytes: null,
       reclaimedBytes: null,
+      logicalRemovedBytes: null,
+      physicalDiskRecovery: "unknown",
       cookiesPreserved: true,
       error: {
         code: "EXECUTION_FAILED",

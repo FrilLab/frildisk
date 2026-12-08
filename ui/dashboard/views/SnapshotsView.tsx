@@ -1,44 +1,38 @@
-import {
-  Archive,
-  Camera,
-  CheckCircle2,
-  Download,
-  GitCompare,
-  RotateCcw,
-  Trash2,
-  Upload,
-} from "lucide-react";
+import { Archive, Camera, Download, GitCompare, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
   formatBytes,
   formatTimestamp,
   getMessages,
   getStorageKindLabel,
-} from "../../core/i18n";
+} from "../../../core/i18n";
 import {
-  createStreamingZipArchive,
-  importAndVerifySnapshotArchive,
-} from "../../core/snapshot/archive";
-import { diffSnapshots } from "../../core/snapshot/diff";
+  createChunkedBlobZipSink,
+  RESOURCE_LIMITS,
+  streamZipToSink,
+  type WritableZipSink,
+} from "../../../core/snapshot/archive";
+import { diffSnapshots } from "../../../core/snapshot/diff";
 import type {
   ByteUnitSystem,
   CleanableStorageKind,
   LocaleCode,
-  RestoreConflictPolicy,
-  RestorePlan,
-  RestoreResult,
   SnapshotDiff,
   SnapshotManifest,
-} from "../../core/storage/types";
-import { type OpenTabTarget, sendRequest } from "../../core/transport/protocol";
+} from "../../../core/storage/types";
+import {
+  type OpenTabTarget,
+  type SnapshotExportChunkEvent,
+  sendRequest,
+} from "../../../core/transport/protocol";
 import {
   Badge,
   Button,
   Card,
   ErrorAlert,
-  InfoBanner,
   Select,
-} from "../../ui/components/primitives";
+} from "../../components/primitives";
+import { SnapshotRestoreCard } from "./SnapshotRestoreCard";
 
 const SNAPSHOT_KINDS: CleanableStorageKind[] = [
   "opfs",
@@ -55,23 +49,7 @@ function b64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-function bytesToB64(bytes: Uint8Array): string {
-  let bin = "";
-  const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + step));
-  }
-  return btoa(bin);
-}
-
-function triggerBlobDownload(
-  filename: string,
-  bytes: Uint8Array,
-  mime: string,
-) {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const blob = new Blob([copy.buffer], { type: mime });
+function triggerBlobDownload(filename: string, blob: Blob) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -98,26 +76,17 @@ export function SnapshotsView({
     "opfs",
     "local-storage",
     "indexeddb",
+    "cache-storage",
   ]);
+  const [includeSensitive, setIncludeSensitive] = useState(false);
+  const [exportSessionId, setExportSessionId] = useState<string | null>(null);
+  const [exportProgress, setExportProgress] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Diff state
   const [beforeId, setBeforeId] = useState("");
   const [afterId, setAfterId] = useState("");
   const [diff, setDiff] = useState<SnapshotDiff | null>(null);
-
-  // Restore state
-  const [importedArchive, setImportedArchive] = useState<{
-    manifest: SnapshotManifest;
-    payloads: Record<string, string>;
-  } | null>(null);
-  const [conflictPolicy, setConflictPolicy] =
-    useState<RestoreConflictPolicy>("skip");
-  const [restorePlan, setRestorePlan] = useState<RestorePlan | null>(null);
-  const [restoreResult, setRestoreResult] = useState<RestoreResult | null>(
-    null,
-  );
 
   const refresh = useCallback(async () => {
     const res = await sendRequest({ type: "LIST_SNAPSHOTS" });
@@ -133,7 +102,8 @@ export function SnapshotsView({
       openTabs.length > 0 &&
       !openTabs.some((x) => x.tabId === selectedTabId)
     ) {
-      setSelectedTabId(openTabs[0]!.tabId);
+      const first = openTabs[0];
+      if (first) setSelectedTabId(first.tabId);
     }
   }, [openTabs, selectedTabId]);
 
@@ -156,46 +126,159 @@ export function SnapshotsView({
       kinds: selectedKinds,
     });
     setBusy(false);
-    if (!res.ok) {
-      setError(res.error.message);
-      return;
-    }
-    await refresh();
+    if (!res.ok) setError(res.error.message);
+    else await refresh();
   }
 
   async function handleExportFullZip() {
     if (!activeTab) return;
     setBusy(true);
     setError(null);
+    setExportProgress("Starting streaming export session...");
+    let activeSessionId: string | null = null;
     try {
-      const res = await sendRequest({
-        type: "EXPORT_FULL_SNAPSHOT_DATA",
+      let sink: WritableZipSink;
+      let fallbackBlobGetter: (() => Blob) | null = null;
+      const suggestedName = `frildisk-snapshot-${Date.now()}.zip`;
+      const picker = (
+        window as Window & {
+          showSaveFilePicker?: (opts: {
+            suggestedName: string;
+            types: { description: string; accept: Record<string, string[]> }[];
+          }) => Promise<{ createWritable: () => Promise<WritableZipSink> }>;
+        }
+      ).showSaveFilePicker;
+
+      if (typeof picker === "function") {
+        try {
+          const handle = await picker({
+            suggestedName,
+            types: [
+              {
+                description: "FrilDisk Snapshot ZIP",
+                accept: { "application/zip": [".zip"] },
+              },
+            ],
+          });
+          sink = await handle.createWritable();
+        } catch (pickerErr) {
+          if (
+            pickerErr instanceof DOMException &&
+            pickerErr.name === "AbortError"
+          ) {
+            return;
+          }
+          const fb = createChunkedBlobZipSink(
+            RESOURCE_LIMITS.MAX_BLOB_FALLBACK_BYTES,
+          );
+          sink = fb.sink;
+          fallbackBlobGetter = fb.getBlob;
+        }
+      } else {
+        const fb = createChunkedBlobZipSink(
+          RESOURCE_LIMITS.MAX_BLOB_FALLBACK_BYTES,
+        );
+        sink = fb.sink;
+        fallbackBlobGetter = fb.getBlob;
+      }
+
+      const startRes = await sendRequest({
+        type: "START_SNAPSHOT_EXPORT_SESSION",
         tabId: activeTab.tabId,
         origin: activeTab.origin,
         kinds: selectedKinds,
+        includeSensitive,
+        maxTotalBytes: fallbackBlobGetter
+          ? RESOURCE_LIMITS.MAX_BLOB_FALLBACK_BYTES
+          : RESOURCE_LIMITS.MAX_ZIP_IMPORT_TOTAL_BYTES,
       });
-      if (!res.ok) throw new Error(res.error.message);
-      const { manifest, filesBase64 } = res.data;
-      const manifestBytes = new TextEncoder().encode(
-        JSON.stringify(manifest, null, 2),
-      );
-      const entries = [
-        { archivePath: "manifest.json", data: manifestBytes },
-        ...Object.entries(filesBase64).map(([archivePath, b64]) => ({
-          archivePath,
-          data: b64ToBytes(b64),
-        })),
-      ];
-      const zipBytes = await createStreamingZipArchive(entries);
-      triggerBlobDownload(
-        `frildisk-snapshot-${manifest.id}.zip`,
-        zipBytes,
-        "application/zip",
-      );
+      if (!startRes.ok) throw new Error(startRes.error.message);
+      activeSessionId = startRes.data.sessionId;
+      setExportSessionId(activeSessionId);
+
+      const sid = activeSessionId;
+      let finalManifest: SnapshotManifest | null = null;
+      let pendingEvent: SnapshotExportChunkEvent | null = null;
+
+      const pullEvent = async (): Promise<SnapshotExportChunkEvent> => {
+        if (pendingEvent) {
+          const ev = pendingEvent;
+          pendingEvent = null;
+          return ev;
+        }
+        const res = await sendRequest({
+          type: "NEXT_SNAPSHOT_EXPORT_CHUNK",
+          sessionId: sid,
+        });
+        if (!res.ok) throw new Error(res.error.message);
+        return res.data;
+      };
+
+      async function* streamEntries() {
+        while (true) {
+          const ev = await pullEvent();
+          if (ev.event === "manifest" || ev.event === "cancelled") {
+            finalManifest = ev.manifest;
+            const manifestBytes = new TextEncoder().encode(
+              JSON.stringify(ev.manifest, null, 2),
+            );
+            yield {
+              archivePath: "manifest.json",
+              chunks: [manifestBytes],
+            };
+            return;
+          }
+          const entryPath = ev.archivePath;
+          const firstEvent = ev;
+          async function* entryChunks(): AsyncGenerator<Uint8Array> {
+            let cur = firstEvent;
+            while (true) {
+              setExportProgress(
+                `Streaming ${cur.entriesCompleted} entries (${formatBytes(cur.bytesExported, unitSystem, locale)})...`,
+              );
+              if (cur.base64.length > 0) {
+                yield b64ToBytes(cur.base64);
+              }
+              if (cur.entryDone) return;
+              const next = await pullEvent();
+              if (
+                next.event !== "entry-chunk" ||
+                next.archivePath !== entryPath
+              ) {
+                pendingEvent = next;
+                return;
+              }
+              cur = next;
+            }
+          }
+          yield {
+            archivePath: entryPath,
+            chunks: entryChunks(),
+          };
+        }
+      }
+
+      await streamZipToSink(streamEntries(), sink);
+      if (fallbackBlobGetter) {
+        const snapId =
+          (finalManifest as SnapshotManifest | null)?.id ?? Date.now();
+        triggerBlobDownload(
+          `frildisk-snapshot-${snapId}.zip`,
+          fallbackBlobGetter(),
+        );
+      }
       await refresh();
     } catch (err) {
+      if (activeSessionId) {
+        void sendRequest({
+          type: "CLOSE_SNAPSHOT_EXPORT_SESSION",
+          sessionId: activeSessionId,
+        });
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setExportSessionId(null);
+      setExportProgress(null);
       setBusy(false);
     }
   }
@@ -205,62 +288,6 @@ export function SnapshotsView({
     const a = snapshots.find((s) => s.id === afterId);
     if (!b || !a) return;
     setDiff(diffSnapshots(b, a));
-  }
-
-  async function handleImportZip(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setError(null);
-    setRestorePlan(null);
-    setRestoreResult(null);
-    try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const parsed = await importAndVerifySnapshotArchive(bytes);
-      const payloads: Record<string, string> = {};
-      for (const [k, v] of parsed.files.entries()) {
-        payloads[k] = bytesToB64(v);
-      }
-      setImportedArchive({ manifest: parsed.manifest, payloads });
-    } catch (err) {
-      const msg =
-        err && typeof err === "object" && "message" in err
-          ? String((err as { message: unknown }).message)
-          : String(err);
-      setError(msg);
-    }
-  }
-
-  async function handleDryRunRestore() {
-    if (!importedArchive || !activeTab) return;
-    setBusy(true);
-    setError(null);
-    const res = await sendRequest({
-      type: "PLAN_RESTORE",
-      tabId: activeTab.tabId,
-      origin: activeTab.origin,
-      manifest: importedArchive.manifest,
-      conflictPolicy,
-    });
-    setBusy(false);
-    if (!res.ok) setError(res.error.message);
-    else setRestorePlan(res.data);
-  }
-
-  async function handleExecuteRestore() {
-    if (!importedArchive || !activeTab || !restorePlan) return;
-    setBusy(true);
-    setError(null);
-    const res = await sendRequest({
-      type: "EXECUTE_RESTORE",
-      tabId: activeTab.tabId,
-      origin: activeTab.origin,
-      plan: restorePlan,
-      payloads: importedArchive.payloads,
-      confirmed: true,
-    });
-    setBusy(false);
-    if (!res.ok) setError(res.error.message);
-    else setRestoreResult(res.data);
   }
 
   return (
@@ -306,7 +333,20 @@ export function SnapshotsView({
           ))}
         </div>
 
-        <div className="flex flex-wrap gap-2">
+        <label className="flex items-start gap-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-950 dark:bg-amber-950/40 dark:text-amber-100 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={includeSensitive}
+            onChange={(e) => setIncludeSensitive(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            <strong>Opt-in:</strong> Include detected sensitive keys/headers in
+            Full Snapshot (excluded by default; cookies are ALWAYS excluded).
+          </span>
+        </label>
+
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="secondary"
             disabled={busy || !activeTab || selectedKinds.length === 0}
@@ -315,14 +355,33 @@ export function SnapshotsView({
             <Camera className="h-3.5 w-3.5" />
             {t.snapshotMetadataTitle}
           </Button>
-          <Button
-            variant="primary"
-            disabled={busy || !activeTab || selectedKinds.length === 0}
-            onClick={() => void handleExportFullZip()}
-          >
-            <Archive className="h-3.5 w-3.5" />
-            {busy ? "Working..." : t.snapshotFullTitle}
-          </Button>
+          {exportSessionId ? (
+            <>
+              <Button
+                variant="danger"
+                onClick={() =>
+                  void sendRequest({
+                    type: "ABORT_OPERATION",
+                    requestId: exportSessionId,
+                  })
+                }
+              >
+                {t.actionCancel}
+              </Button>
+              {exportProgress && (
+                <span className="text-xs fd-text-muted">{exportProgress}</span>
+              )}
+            </>
+          ) : (
+            <Button
+              variant="primary"
+              disabled={busy || !activeTab || selectedKinds.length === 0}
+              onClick={() => void handleExportFullZip()}
+            >
+              <Archive className="h-3.5 w-3.5" />
+              {busy ? "Working..." : t.snapshotFullTitle}
+            </Button>
+          )}
         </div>
       </Card>
 
@@ -341,9 +400,9 @@ export function SnapshotsView({
               <thead className="fd-surface-muted border-b text-[11px]">
                 <tr>
                   <th className="px-2.5 py-1.5">Origin</th>
-                  <th className="px-2.5 py-1.5">Mode</th>
+                  <th className="px-2.5 py-1.5">Mode &amp; Completeness</th>
                   <th className="px-2.5 py-1.5">Entries</th>
-                  <th className="px-2.5 py-1.5">Measured Size</th>
+                  <th className="px-2.5 py-1.5">Exported Size</th>
                   <th className="px-2.5 py-1.5">Captured</th>
                   <th className="px-2.5 py-1.5 text-right">Actions</th>
                 </tr>
@@ -352,16 +411,29 @@ export function SnapshotsView({
                 {snapshots.map((s) => (
                   <tr key={s.id}>
                     <td className="px-2.5 py-1.5 font-mono">{s.origin}</td>
-                    <td className="px-2.5 py-1.5">
+                    <td className="px-2.5 py-1.5 space-x-1">
                       <Badge variant={s.restorable ? "blue" : "neutral"}>
                         {s.mode === "full"
                           ? "Full (Restorable)"
                           : "Metadata Only"}
                       </Badge>
+                      <Badge
+                        variant={
+                          s.completeness === "partial" ? "yellow" : "green"
+                        }
+                      >
+                        {s.completeness === "partial"
+                          ? `Partial (${s.omittedEntries?.length ?? 0} omitted)`
+                          : "Complete"}
+                      </Badge>
                     </td>
                     <td className="px-2.5 py-1.5">{s.totalEntries}</td>
                     <td className="px-2.5 py-1.5 font-mono">
-                      {formatBytes(s.totalMeasuredBytes, unitSystem, locale)}
+                      {formatBytes(
+                        s.exportedBytes ?? s.totalMeasuredBytes,
+                        unitSystem,
+                        locale,
+                      )}
                     </td>
                     <td className="px-2.5 py-1.5 fd-text-muted">
                       {formatTimestamp(s.createdAt, locale)}
@@ -374,10 +446,9 @@ export function SnapshotsView({
                           onClick={() =>
                             triggerBlobDownload(
                               `${s.id}-manifest.json`,
-                              new TextEncoder().encode(
-                                JSON.stringify(s, null, 2),
-                              ),
-                              "application/json",
+                              new Blob([JSON.stringify(s, null, 2)], {
+                                type: "application/json",
+                              }),
                             )
                           }
                         >
@@ -395,7 +466,7 @@ export function SnapshotsView({
                             await refresh();
                           }}
                         >
-                          <Trash2 className="h-3 w-3 text-red-600" />
+                          <Trash2 className="h-3 w-3" />
                         </Button>
                       </div>
                     </td>
@@ -411,7 +482,7 @@ export function SnapshotsView({
       <Card className="space-y-3">
         <div className="flex items-center gap-2">
           <GitCompare className="h-4 w-4 text-[#1186CE]" />
-          <h3 className="text-xs font-semibold">{t.snapshotDiffTitle}</h3>
+          <h3 className="text-xs font-semibold">Compare Two Snapshots</h3>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Select
@@ -422,7 +493,7 @@ export function SnapshotsView({
             <option value="">Before snapshot...</option>
             {snapshots.map((s) => (
               <option key={s.id} value={s.id}>
-                {s.origin} ({s.mode}, {formatTimestamp(s.createdAt, locale)})
+                {s.origin} ({s.mode}) — {formatTimestamp(s.createdAt, locale)}
               </option>
             ))}
           </Select>
@@ -434,17 +505,17 @@ export function SnapshotsView({
             <option value="">After snapshot...</option>
             {snapshots.map((s) => (
               <option key={s.id} value={s.id}>
-                {s.origin} ({s.mode}, {formatTimestamp(s.createdAt, locale)})
+                {s.origin} ({s.mode}) — {formatTimestamp(s.createdAt, locale)}
               </option>
             ))}
           </Select>
           <Button
-            size="sm"
-            variant="primary"
+            size="xs"
+            variant="secondary"
             disabled={!beforeId || !afterId || beforeId === afterId}
             onClick={handleRunDiff}
           >
-            Compare
+            Run Diff
           </Button>
         </div>
 
@@ -500,113 +571,12 @@ export function SnapshotsView({
         )}
       </Card>
 
-      {/* Safe Selective Restore */}
-      <Card className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <RotateCcw className="h-4 w-4 text-[#1186CE]" />
-            <h3 className="text-xs font-semibold">{t.snapshotRestoreTitle}</h3>
-          </div>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--fd-surface-muted)]">
-            <Upload className="h-3.5 w-3.5" />
-            Import Full Snapshot ZIP
-            <input
-              type="file"
-              accept=".zip"
-              className="hidden"
-              onChange={handleImportZip}
-            />
-          </label>
-        </div>
-
-        <InfoBanner tone="warning">{t.snapshotRestoreWarning}</InfoBanner>
-
-        {importedArchive && (
-          <div className="space-y-2.5 rounded-md border p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span>
-                Verified Archive:{" "}
-                <strong>{importedArchive.manifest.origin}</strong> (
-                {importedArchive.manifest.totalEntries} entries, SHA-256
-                verified)
-              </span>
-              <div className="flex items-center gap-2">
-                <Select
-                  aria-label="Conflict policy"
-                  value={conflictPolicy}
-                  onChange={(e) => {
-                    setConflictPolicy(e.target.value as RestoreConflictPolicy);
-                    setRestorePlan(null);
-                  }}
-                >
-                  <option value="skip">On Conflict: Skip</option>
-                  <option value="rename">On Conflict: Rename</option>
-                  <option value="replace">On Conflict: Replace</option>
-                </Select>
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  disabled={!activeTab || busy}
-                  onClick={() => void handleDryRunRestore()}
-                >
-                  Dry Run Plan
-                </Button>
-              </div>
-            </div>
-
-            {restorePlan && (
-              <div className="space-y-2 border-t pt-2">
-                {!restorePlan.valid ? (
-                  <ErrorAlert
-                    message={restorePlan.validationErrors.join(" ")}
-                  />
-                ) : (
-                  <>
-                    <div className="text-xs">
-                      Dry Run:{" "}
-                      {
-                        restorePlan.items.filter((i) => i.action !== "skip")
-                          .length
-                      }{" "}
-                      entries to restore (
-                      {formatBytes(
-                        restorePlan.totalRestoreBytes,
-                        unitSystem,
-                        locale,
-                      )}
-                      ),{" "}
-                      {
-                        restorePlan.items.filter((i) => i.action === "skip")
-                          .length
-                      }{" "}
-                      skipped.
-                    </div>
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      disabled={busy}
-                      onClick={() => void handleExecuteRestore()}
-                    >
-                      Confirm & Execute Restore
-                    </Button>
-                  </>
-                )}
-              </div>
-            )}
-
-            {restoreResult && (
-              <div className="flex items-center gap-2 rounded border p-2 text-xs">
-                <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                <span>
-                  Restore {restoreResult.status}: {restoreResult.restoredCount}{" "}
-                  restored, {restoreResult.skippedCount} skipped,{" "}
-                  {restoreResult.failedCount} failed.
-                </span>
-              </div>
-            )}
-          </div>
-        )}
-      </Card>
+      <SnapshotRestoreCard
+        activeTab={activeTab}
+        locale={locale}
+        unitSystem={unitSystem}
+        onError={setError}
+      />
     </div>
   );
 }

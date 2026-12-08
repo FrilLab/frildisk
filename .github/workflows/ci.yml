@@ -34,6 +34,7 @@ jobs:
       - run: pnpm audit:security
       - run: pnpm lint
       - run: pnpm typecheck
+      - run: pnpm audit:arch
       - run: pnpm test
       - run: pnpm build
       - run: pnpm zip

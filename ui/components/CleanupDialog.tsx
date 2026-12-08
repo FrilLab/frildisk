@@ -149,11 +149,28 @@ export function CleanupDialog({
                 <div className="font-semibold capitalize">
                   Cleanup {result.status}
                 </div>
-                <div className="text-xs fd-text-muted">
-                  Before: {formatBytes(result.beforeBytes, unitSystem, locale)}{" "}
-                  → After: {formatBytes(result.afterBytes, unitSystem, locale)}{" "}
-                  ( Reclaimed:{" "}
-                  {formatBytes(result.reclaimedBytes, unitSystem, locale)})
+                <div className="text-xs fd-text-muted space-y-0.5">
+                  <div>
+                    Estimated usage:{" "}
+                    {formatBytes(result.beforeBytes, unitSystem, locale)} →{" "}
+                    {formatBytes(result.afterBytes, unitSystem, locale)} (Est.
+                    delta:{" "}
+                    {formatBytes(
+                      result.estimatedUsageDeltaBytes,
+                      unitSystem,
+                      locale,
+                    )}
+                    )
+                  </div>
+                  <div>
+                    Logical removed:{" "}
+                    {formatBytes(
+                      result.logicalRemovedBytes,
+                      unitSystem,
+                      locale,
+                    )}{" "}
+                    • Physical disk recovery: <em>Unknown (browser-managed)</em>
+                  </div>
                 </div>
               </div>
             </div>
@@ -177,12 +194,14 @@ export function CleanupDialog({
                       variant={
                         tr.status === "deleted"
                           ? "green"
-                          : tr.status === "partial"
+                          : tr.status === "partial" || tr.status === "pending"
                             ? "yellow"
                             : "red"
                       }
                     >
-                      {tr.status}
+                      {tr.pendingBrowserDeletion
+                        ? "pending (browser queued)"
+                        : tr.status}
                     </Badge>
                   </div>
                 </div>

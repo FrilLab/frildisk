@@ -1,137 +1,38 @@
-import { unzipSync, Zip, ZipDeflate } from "fflate";
+import { AsyncUnzipInflate, Unzip } from "fflate";
 import { sanitizeRelativePath } from "../security/guard";
 import type { SnapshotManifest, StorageError } from "../storage/types";
 import { validateSnapshotManifest } from "./manifest";
+import { ARCHIVE_LIMITS, RESOURCE_LIMITS, sha256Hex } from "./zip-writer";
 
-export const ARCHIVE_LIMITS = {
-  maxEntryCount: 5000,
-  maxSingleEntryBytes: 64 * 1024 * 1024, // 64 MiB
-  maxTotalUncompressedBytes: 256 * 1024 * 1024, // 256 MiB
-  maxCompressionRatio: 100, // Reject >100:1 expansion ratio (ZIP bomb protection)
-  maxManifestBytes: 10 * 1024 * 1024,
-} as const;
-
-export interface ArchiveInputEntry {
-  archivePath: string;
-  data: Uint8Array;
-}
-
-export async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
-  return Array.from(new Uint8Array(digest), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
-}
-
-/**
- * Create a streaming ZIP archive using fflate without double-buffering entry copies.
- * Supports AbortSignal cancellation and progress reporting.
- */
-export async function createStreamingZipArchive(
-  entries: AsyncIterable<ArchiveInputEntry> | Iterable<ArchiveInputEntry>,
-  options?: {
-    signal?: AbortSignal;
-    onProgress?: (info: {
-      entriesWritten: number;
-      bytesWritten: number;
-    }) => void;
-  },
-): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [];
-  let totalZipBytes = 0;
-
-  return await new Promise<Uint8Array>((resolve, reject) => {
-    const zip = new Zip((err, data, final) => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      chunks.push(data);
-      totalZipBytes += data.byteLength;
-      if (final) {
-        const merged = new Uint8Array(totalZipBytes);
-        let offset = 0;
-        for (const c of chunks) {
-          merged.set(c, offset);
-          offset += c.byteLength;
-        }
-        resolve(merged);
-      }
-    });
-
-    (async () => {
-      try {
-        const seenPaths = new Set<string>();
-        let entriesWritten = 0;
-        let bytesWritten = 0;
-
-        for await (const entry of entries) {
-          if (options?.signal?.aborted) {
-            throw {
-              code: "ABORTED",
-              message: "Archive generation cancelled.",
-              recoverable: true,
-            } satisfies StorageError;
-          }
-          const safePath = sanitizeRelativePath(entry.archivePath);
-          if (!safePath) {
-            throw {
-              code: "ARCHIVE_UNSAFE",
-              message: `Refused unsafe archive path: ${entry.archivePath}`,
-              recoverable: false,
-            } satisfies StorageError;
-          }
-          if (seenPaths.has(safePath)) {
-            throw {
-              code: "ARCHIVE_UNSAFE",
-              message: `Duplicate archive entry path: ${safePath}`,
-              recoverable: false,
-            } satisfies StorageError;
-          }
-          seenPaths.add(safePath);
-
-          const fileStream = new ZipDeflate(safePath, { level: 6 });
-          zip.add(fileStream);
-          // Push in bounded 256 KiB chunks to avoid UI stalls on large files
-          const step = 256 * 1024;
-          for (let offset = 0; offset < entry.data.byteLength; offset += step) {
-            if (options?.signal?.aborted) {
-              throw {
-                code: "ABORTED",
-                message: "Archive generation cancelled.",
-                recoverable: true,
-              } satisfies StorageError;
-            }
-            const end = Math.min(offset + step, entry.data.byteLength);
-            const slice = entry.data.subarray(offset, end);
-            fileStream.push(slice, end >= entry.data.byteLength);
-          }
-          if (entry.data.byteLength === 0) {
-            fileStream.push(new Uint8Array(0), true);
-          }
-          entriesWritten += 1;
-          bytesWritten += entry.data.byteLength;
-          options?.onProgress?.({ entriesWritten, bytesWritten });
-        }
-
-        zip.end();
-      } catch (err) {
-        reject(err);
-      }
-    })();
-  });
-}
+export {
+  ARCHIVE_LIMITS,
+  type ArchiveInputEntry,
+  createChunkedBlobZipSink,
+  createStreamingZipArchive,
+  RESOURCE_LIMITS,
+  type StreamingArchiveEntry,
+  sha256Hex,
+  sha256HexStream,
+  streamZipToSink,
+  type WritableZipSink,
+} from "./zip-writer";
 
 export interface ParsedSnapshotArchive {
   manifest: SnapshotManifest;
   files: ReadonlyMap<string, Uint8Array>;
 }
 
+export interface ZipDirectoryEntryMeta {
+  name: string;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+}
+
 /**
- * Inspect ZIP central directory headers BEFORE inflating anything to defeat
- * ZIP bombs, path traversal, excessive entry counts, and duplicate paths.
+ * Inspect BOTH ZIP Central Directory AND Local File Headers BEFORE inflating
+ * anything to defeat spoofed size headers, ZIP bombs, path traversal, excessive
+ * entry counts, and duplicate paths.
  */
 export function inspectZipCentralDirectory(
   zipBytes: Uint8Array,
@@ -140,6 +41,7 @@ export function inspectZipCentralDirectory(
   | {
       ok: true;
       entryNames: string[];
+      entries: ZipDirectoryEntryMeta[];
       totalUncompressed: number;
     }
   | {
@@ -171,7 +73,6 @@ export function inspectZipCentralDirectory(
     zipBytes.byteOffset,
     zipBytes.byteLength,
   );
-  // Locate End of Central Directory (EOCD) signature 0x06054b50
   const searchStart = Math.max(0, zipBytes.byteLength - 65557);
   let eocdOffset = -1;
   for (let i = zipBytes.byteLength - 22; i >= searchStart; i -= 1) {
@@ -221,6 +122,7 @@ export function inspectZipCentralDirectory(
   let totalUncompressed = 0;
   const seenNames = new Set<string>();
   const entryNames: string[] = [];
+  const entries: ZipDirectoryEntryMeta[] = [];
   const decoder = new TextDecoder("utf-8", { fatal: false });
 
   for (let i = 0; i < totalEntries; i += 1) {
@@ -238,11 +140,13 @@ export function inspectZipCentralDirectory(
       };
     }
 
+    const gpFlags = view.getUint16(pos + 8, true);
     const compressedSize = view.getUint32(pos + 20, true);
     const uncompressedSize = view.getUint32(pos + 24, true);
     const nameLen = view.getUint16(pos + 28, true);
     const extraLen = view.getUint16(pos + 30, true);
     const commentLen = view.getUint16(pos + 32, true);
+    const localHeaderOffset = view.getUint32(pos + 42, true);
     const nameStart = pos + 46;
     const nameEnd = nameStart + nameLen;
     if (nameEnd > zipBytes.byteLength) {
@@ -271,18 +175,75 @@ export function inspectZipCentralDirectory(
         },
       };
     }
-    if (seenNames.has(rawName)) {
+    const dedupeKey = normalized.toLowerCase();
+    if (seenNames.has(rawName) || seenNames.has(dedupeKey)) {
       return {
         ok: false,
         error: {
           code: "ARCHIVE_UNSAFE",
-          message: `Archive contains duplicate entry path: "${rawName}".`,
+          message: `Archive contains duplicate or case-colliding entry path: "${rawName}".`,
           recoverable: false,
         },
       };
     }
     seenNames.add(rawName);
-    entryNames.push(rawName);
+    seenNames.add(dedupeKey);
+
+    // Cross-verify Local File Header (0x04034b50) against Central Directory
+    if (
+      localHeaderOffset + 30 > zipBytes.byteLength ||
+      view.getUint32(localHeaderOffset, true) !== 0x04034b50
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: "ARCHIVE_UNSAFE",
+          message: `Missing or invalid Local File Header for "${rawName}".`,
+          recoverable: false,
+        },
+      };
+    }
+    const lhNameLen = view.getUint16(localHeaderOffset + 26, true);
+    if (localHeaderOffset + 30 + lhNameLen > zipBytes.byteLength) {
+      return {
+        ok: false,
+        error: {
+          code: "MALFORMED_DATA",
+          message: `Local File Header filename truncated for "${rawName}".`,
+          recoverable: false,
+        },
+      };
+    }
+    const lhName = decoder.decode(
+      zipBytes.subarray(
+        localHeaderOffset + 30,
+        localHeaderOffset + 30 + lhNameLen,
+      ),
+    );
+    if (lhName !== rawName) {
+      return {
+        ok: false,
+        error: {
+          code: "ARCHIVE_UNSAFE",
+          message: `Local File Header filename ("${lhName}") mismatches Central Directory ("${rawName}").`,
+          recoverable: false,
+        },
+      };
+    }
+    const usesDataDescriptor = (gpFlags & 0x08) !== 0;
+    if (!usesDataDescriptor) {
+      const lhUncomp = view.getUint32(localHeaderOffset + 22, true);
+      if (lhUncomp !== uncompressedSize) {
+        return {
+          ok: false,
+          error: {
+            code: "ARCHIVE_UNSAFE",
+            message: `Local Header uncompressed size (${lhUncomp}) mismatches Central Directory (${uncompressedSize}) for "${rawName}".`,
+            recoverable: false,
+          },
+        };
+      }
+    }
 
     if (uncompressedSize > maxSingleEntryBytes) {
       return {
@@ -321,19 +282,181 @@ export function inspectZipCentralDirectory(
       };
     }
 
+    entryNames.push(rawName);
+    entries.push({
+      name: rawName,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
+
     pos = nameEnd + extraLen + commentLen;
   }
 
-  return { ok: true, entryNames, totalUncompressed };
+  return { ok: true, entryNames, entries, totalUncompressed };
 }
 
-/**
- * Safely import and verify a Full Snapshot ZIP archive:
- * 1. Central directory pre-check (ZIP bombs, traversal, duplicates, count)
- * 2. Inflate with filter
- * 3. Validate manifest.json schema
- * 4. Verify SHA-256 integrity hashes for all entries present in the manifest
- */
+async function streamingSafeUnzip(
+  zipBytes: Uint8Array,
+  directoryEntries: readonly ZipDirectoryEntryMeta[],
+  limits: Partial<typeof ARCHIVE_LIMITS>,
+): Promise<Map<string, Uint8Array>> {
+  const maxSingle =
+    limits.maxSingleEntryBytes ?? ARCHIVE_LIMITS.maxSingleEntryBytes;
+  const maxTotal =
+    limits.maxTotalUncompressedBytes ??
+    ARCHIVE_LIMITS.maxTotalUncompressedBytes;
+  const maxRatio =
+    limits.maxCompressionRatio ?? ARCHIVE_LIMITS.maxCompressionRatio;
+
+  const metaByName = new Map(directoryEntries.map((e) => [e.name, e]));
+  const result = new Map<string, Uint8Array>();
+  let actualTotalInflated = 0;
+
+  return await new Promise<Map<string, Uint8Array>>((resolve, reject) => {
+    let failed = false;
+    const fail = (error: StorageError) => {
+      if (failed) return;
+      failed = true;
+      reject(error);
+    };
+
+    const pendingFiles: Promise<void>[] = [];
+    const unzipper = new Unzip();
+    unzipper.register(AsyncUnzipInflate);
+
+    unzipper.onfile = (file) => {
+      if (failed) return;
+      if (file.name.endsWith("/")) return;
+      const meta = metaByName.get(file.name);
+      if (!meta) {
+        fail({
+          code: "ARCHIVE_UNSAFE",
+          message: `Unexpected archive entry not in validated directory: "${file.name}".`,
+          recoverable: false,
+        });
+        return;
+      }
+
+      const chunks: Uint8Array[] = [];
+      let entryActualBytes = 0;
+
+      const filePromise = new Promise<void>((resFile) => {
+        file.ondata = (err, data, final) => {
+          if (failed) return;
+          if (err) {
+            fail({
+              code: "MALFORMED_DATA",
+              message: `Decompression error on "${file.name}": ${err.message}`,
+              recoverable: false,
+            });
+            return;
+          }
+          if (data.byteLength > 0) {
+            entryActualBytes += data.byteLength;
+            actualTotalInflated += data.byteLength;
+            if (entryActualBytes > maxSingle) {
+              fail({
+                code: "ARCHIVE_UNSAFE",
+                message: `Actual decompressed size of "${file.name}" exceeded single-entry limit.`,
+                recoverable: false,
+              });
+              return;
+            }
+            if (actualTotalInflated > maxTotal) {
+              fail({
+                code: "ARCHIVE_UNSAFE",
+                message:
+                  "Actual total decompressed size exceeded archive safety limit.",
+                recoverable: false,
+              });
+              return;
+            }
+            if (
+              entryActualBytes > 64 * 1024 &&
+              meta.compressedSize > 0 &&
+              entryActualBytes / meta.compressedSize > maxRatio
+            ) {
+              fail({
+                code: "ARCHIVE_UNSAFE",
+                message: `Actual compression ratio of "${file.name}" exceeded bomb threshold.`,
+                recoverable: false,
+              });
+              return;
+            }
+            const copy = new Uint8Array(data.byteLength);
+            copy.set(data);
+            chunks.push(copy);
+          }
+
+          if (final) {
+            if (
+              meta.uncompressedSize > 0 &&
+              entryActualBytes !== meta.uncompressedSize
+            ) {
+              fail({
+                code: "ARCHIVE_UNSAFE",
+                message: `Entry "${file.name}" actual decompressed size (${entryActualBytes}) mismatches header (${meta.uncompressedSize}).`,
+                recoverable: false,
+              });
+              return;
+            }
+            const merged = new Uint8Array(entryActualBytes);
+            let off = 0;
+            for (const c of chunks) {
+              merged.set(c, off);
+              off += c.byteLength;
+            }
+            result.set(file.name, merged);
+            resFile();
+          }
+        };
+        file.start();
+      });
+      pendingFiles.push(filePromise);
+    };
+
+    (async () => {
+      try {
+        const step = RESOURCE_LIMITS.messageChunkBytes;
+        for (let off = 0; off < zipBytes.byteLength; off += step) {
+          if (failed) return;
+          const end = Math.min(off + step, zipBytes.byteLength);
+          unzipper.push(
+            zipBytes.subarray(off, end),
+            end >= zipBytes.byteLength,
+          );
+        }
+        await Promise.all(pendingFiles);
+        if (!failed) resolve(result);
+      } catch (err) {
+        fail({
+          code: "MALFORMED_DATA",
+          message: `Failed to parse ZIP stream: ${err instanceof Error ? err.message : String(err)}`,
+          recoverable: false,
+        });
+      }
+    })();
+  });
+}
+
+export async function importAndVerifySnapshotFile(
+  file: { size: number; arrayBuffer(): Promise<ArrayBuffer> },
+  limits?: Partial<typeof ARCHIVE_LIMITS>,
+): Promise<ParsedSnapshotArchive> {
+  const maxFileBytes =
+    limits?.maxTotalUncompressedBytes ?? RESOURCE_LIMITS.maxImportFileBytes;
+  if (file.size > maxFileBytes) {
+    throw {
+      code: "ARCHIVE_UNSAFE",
+      message: `Selected archive (${file.size} bytes) exceeds maximum safe import limit (${maxFileBytes} bytes).`,
+      recoverable: false,
+    } satisfies StorageError;
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return importAndVerifySnapshotArchive(bytes, limits);
+}
+
 export async function importAndVerifySnapshotArchive(
   zipBytes: Uint8Array,
   limits?: Partial<typeof ARCHIVE_LIMITS>,
@@ -343,18 +466,13 @@ export async function importAndVerifySnapshotArchive(
     throw precheck.error;
   }
 
-  let extracted: Record<string, Uint8Array>;
-  try {
-    extracted = unzipSync(zipBytes);
-  } catch (err) {
-    throw {
-      code: "MALFORMED_DATA",
-      message: `Failed to decompress ZIP archive: ${err instanceof Error ? err.message : String(err)}`,
-      recoverable: false,
-    } satisfies StorageError;
-  }
+  const extracted = await streamingSafeUnzip(
+    zipBytes,
+    precheck.entries,
+    limits ?? {},
+  );
 
-  const manifestBytes = extracted["manifest.json"];
+  const manifestBytes = extracted.get("manifest.json");
   if (!manifestBytes) {
     throw {
       code: "MALFORMED_DATA",
@@ -393,10 +511,9 @@ export async function importAndVerifySnapshotArchive(
   const manifest = validation.manifest;
   const files = new Map<string, Uint8Array>();
 
-  // Verify every manifest entry that declares an archivePath and sha256
   for (const entry of manifest.entries) {
     if (!entry.archivePath) continue;
-    const data = extracted[entry.archivePath];
+    const data = extracted.get(entry.archivePath);
     if (!data) {
       throw {
         code: "MALFORMED_DATA",

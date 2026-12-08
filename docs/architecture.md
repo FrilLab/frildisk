@@ -3,46 +3,60 @@
 ## High-Level Data Flow
 
 ```
-Popup / Dashboard / Side Panel / DevTools Panel
+Popup / Dashboard / Side Panel / DevTools Panel (entrypoints/ + ui/)
         │  (Typed FrilDiskRequest via chrome.runtime.sendMessage)
         ▼
-Background Service Worker (entrypoints/background.ts)
+Thin MV3 Bootstrap (entrypoints/background.ts) → Router (background/router.ts)
         │  1. validateRuntimeSender(sender, chrome.runtime.id)
-        │  2. Policy & scope guards (Protected Origins, partition, documentId)
-        │  3. ScanCoordinator / CleanupEngine / RulesEngine / SnapshotEngine
+        │  2. validateRuntimeRequest(rawMessage)  [runtime schema validation]
+        │  3. Feature Handlers (background/handlers/{scan,settings,inspection,cleanup,snapshots,restore,rules}.ts)
+        │  4. Shared Services:
+        │       - ExecutionContextService (background/services/execution-context.ts)
+        │       - OperationRegistry (background/services/operation-registry.ts)
+        │       - PermissionService (background/services/permission-service.ts)
         │
         ├──► Local Persistence (IndexedDB `frildisk-internal` v2 + chrome.storage.local)
         │      - Origin metadata registry (no paths, tokens, or incognito data)
         │      - Bounded history, cleanup logs, metadata snapshots, rules, activity samples
         │
         └──► Validated Document-Scoped Execution (chrome.scripting.executeScript)
-               - Self-contained allowlisted functions in core/storage/adapters/page-bridge.ts
+               - Pinned to documentIds when available; never falls back across navigation/reload
+               - Self-contained allowlisted functions in core/storage/adapters/*.ts
                - Re-verifies window.location.origin === expectedOrigin & window.top === window
                - Native browser APIs: navigator.storage, OPFS, IndexedDB, Cache Storage,
                  localStorage, sessionStorage, ServiceWorkerContainer, navigator.storageBuckets
 ```
 
-## Module Boundaries (`core/`)
+## Unidirectional Dependency Layers
 
-| Module | Responsibility |
+Enforced automatically in CI via `pnpm audit:arch` (`scripts/arch-audit.mjs`):
+
+```
+entrypoints/  ──►  ui/          ──►  core/
+entrypoints/  ──►  background/  ──►  core/
+```
+
+- `core/` MUST NOT import from `ui/`, `background/`, or `entrypoints/`.
+- `ui/` MUST NOT import from `background/` or `entrypoints/`.
+- `background/` MUST NOT import from `ui/` or `entrypoints/`.
+- Zero circular dependencies across all source modules.
+
+## Directory Structure
+
+| Layer / Directory | Responsibility |
 |---|---|
-| `core/storage/types.ts` | Canonical type system separating storage identity (`OriginIdentity`, `StorageKey`, `StoragePartitionState`) from execution context (`ExecutionContextRef`). |
-| `core/storage/origin.ts` | Canonical HTTP(S) origin normalization, site grouping, restricted URL filtering, and origin-only redaction. |
-| `core/storage/structured-clone.ts` | Structured-clone encoder/decoder (`Date`, `RegExp`, `Map`, `Set`, `BigInt`, `ArrayBuffer`, `TypedArray`, `Blob`, circular refs). |
-| `core/storage/adapters/page-bridge.ts` | Self-contained document-scoped page bridge functions for measurement, inspection, and verified cleanup. |
-| `core/storage/registry/registry.ts` | `StorageAdapterRegistry` supporting capability-checked measurement and `AbortSignal` cancellation. |
-| `core/capabilities/matrix.ts` | Explicit capability table (`STORAGE_CAPABILITIES`) and runtime permission detection. |
-| `core/measurement/normalize.ts` | Raw-to-canonical measurement normalization enforcing `unknown !== 0` and preventing quota double-counting. |
-| `core/security/guard.ts` | Runtime sender guard, document/partition scope verification, core cleanup safety gate, secret/header redaction, path traversal sanitizer. |
-| `core/discovery/scanner.ts` | `ScanCoordinator` managing current-tab, bounded-concurrency open-tab, and opt-in passive scanning with deduplication, cancellation, and staleness tracking. |
-| `core/cleanup/engine.ts` | Guided `Plan → Review → Confirm → Revalidate → Execute → Verify → Report` cleanup pipeline. |
-| `core/persistence/db.ts` & `settings.ts` | Native IndexedDB persistence (versioned v1 → v2 migrations, retention pruning) and `chrome.storage.local` settings. |
-| `core/history/analytics.ts` | Daily/weekly trend aggregation, fastest-growing origin ranking, and sampled activity delta creation. |
-| `core/inspection/sqlite-reader.ts` | Lazy-loaded, structurally read-only pure-TypeScript SQLite3 B-tree & record parser operating on immutable file copies with WAL consistency rejection. |
-| `core/inspection/duplicates.ts` | On-demand size pre-filtered, bounded-concurrency SHA-256 duplicate content grouper. |
-| `core/snapshot/` | Manifest schema validation, streaming `fflate` ZIP creation, central-directory security pre-checks, Snapshot Diff, and dry-run Selective Restore. |
-| `core/automation/rules.ts` | Deterministic Storage Rules Engine (`notify`, `prepare-plan`, opt-in Cache Storage-only auto-cleanup). |
-| `core/i18n/index.ts` | English (`en`), Korean (`ko`), and Japanese (`ja`) translations plus locale-aware binary (`KiB/MiB`) vs. decimal (`KB/MB`) formatting. |
+| `entrypoints/` | Thin WXT MV3 entrypoints (`background.ts` 99 lines, `dashboard/main.tsx` 7 lines, `popup/`, `sidepanel/`, `devtools/`, `devtools-panel/`). |
+| `background/router.ts` | Single runtime message entrypoint enforcing sender validation and runtime request schema validation. |
+| `background/services/` | `execution-context.ts` (unified privileged execution boundary with `documentIds` pinning), `operation-registry.ts` (single-use plan consumption, TTLs, locks, cancellation), `permission-service.ts`. |
+| `background/handlers/` | Feature-scoped handlers: `scan.ts`, `settings.ts`, `inspection.ts`, `cleanup.ts`, `snapshots.ts`, `restore.ts`, `rules.ts`. |
+| `core/storage/adapters/` | 8 focused, self-contained `executeScript` modules (`types.ts`, `measure.ts`, `cleanup.ts`, `opfs.ts`, `indexeddb.ts`, `indexeddb-mutate.ts`, `cache-storage.ts`, `web-storage.ts`, `pwa-ai-buckets.ts`). |
+| `core/security/` | `guard.ts` (sender, document/partition scope, cleanup safety, redaction, path sanitization), `request-validator.ts` (runtime schema validation), `sha256.ts` (FIPS 180-4 streaming `IncrementalSha256`). |
+| `core/snapshot/` | `manifest.ts` (completeness & omitted entries), `zip-writer.ts` (streaming ZIP writer & File System Access API sink), `archive.ts` (Central Directory + Local File Header verification & live streaming byte caps), `diff.ts`, `restore.ts` (trusted restore planning & revalidation). |
+| `core/cleanup/engine.ts` | Guided `Plan → Review → Confirm → Revalidate → Execute → Verify → Report` cleanup pipeline with TTL, single-use plans, logical vs. estimated deltas, and `pending` IndexedDB tracking. |
+| `core/automation/rules.ts` | Deterministic Storage Rules Engine with strict origin validation, per-origin deduplication, and safe auto-cleanup constraints. |
+| `core/inspection/` | Lazy-loaded pure-TypeScript SQLite3 B-tree reader (`sqlite-reader.ts`, with WAL, `WITHOUT ROWID`, virtual table, and overflow-cycle checks) and duplicate detector (`duplicates.ts`). |
+| `ui/dashboard/` | `DashboardApp.tsx` shell + 6 views in `ui/dashboard/views/` (`OverviewView`, `SitesView`, `HistoryView`, `SnapshotsView`, `RulesView`, `SettingsView`). |
+| `ui/inspector/` | Shared `StorageInspectorApp.tsx` shell + `SqlitePanel.tsx` + 6 feature panels in `ui/inspector/features/` (`OpfsExplorerPanel`, `IndexedDbPanel`, `CacheStoragePanel`, `WebStoragePanel`, `PwaBucketsPanel`, `AiDuplicatesPanel`). |
 
 ## Shared Inspector Reuse
 

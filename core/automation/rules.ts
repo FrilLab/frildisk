@@ -3,13 +3,132 @@ import { canonicalOrigin, originsEqual } from "../storage/origin";
 import type {
   OriginScanRecord,
   RuleExecutionRecord,
+  StorageError,
   StorageKind,
   StorageMeasurement,
   StorageRule,
 } from "../storage/types";
 
 export const RULES_ALARM_NAME = "frildisk-rules-check";
+export const MAX_DEDUPE_ORIGINS_PER_RULE = 200;
 
+export interface RuleValidationResult {
+  valid: boolean;
+  errors: string[];
+  normalizedOriginPattern?: string;
+}
+
+/**
+ * Runtime schema and safety validation for StorageRule creation/saving.
+ *
+ * Critical P0 guarantees:
+ * - Invalid origin strings are REJECTED (NEVER coerced to wildcard "*").
+ * - Wildcard "*" is ONLY allowed when explicitly specified AND NEVER allowed
+ *   for `auto-cache-cleanup` (which requires an explicitly authorized exact origin).
+ * - Automatic cleanup is strictly limited to `cache-storage` with explicit opt-in.
+ */
+export function validateStorageRuleInput(params: {
+  name: string;
+  originPattern: string;
+  category: StorageKind | "total";
+  thresholdBytes: number | null;
+  growthThresholdBytes?: number | null;
+  action: StorageRule["action"];
+  autoCleanupOptIn: boolean;
+  checkIntervalMinutes?: number;
+  maxMeasurementAgeMinutes?: number;
+}): RuleValidationResult {
+  const errors: string[] = [];
+  const trimmedOrigin = params.originPattern.trim();
+
+  let normalizedOriginPattern: string | undefined;
+  if (trimmedOrigin === "*") {
+    normalizedOriginPattern = "*";
+  } else {
+    const parsed = canonicalOrigin(trimmedOrigin);
+    if (!parsed) {
+      errors.push(
+        `Invalid origin "${params.originPattern}". Enter an exact HTTP(S) origin (e.g. https://example.com) or explicit "*".`,
+      );
+    } else {
+      normalizedOriginPattern = parsed;
+    }
+  }
+
+  if (
+    params.thresholdBytes === null &&
+    (params.growthThresholdBytes === undefined ||
+      params.growthThresholdBytes === null)
+  ) {
+    errors.push("Rule must specify at least one usage or growth threshold.");
+  }
+
+  if (
+    params.thresholdBytes !== null &&
+    (!Number.isFinite(params.thresholdBytes) || params.thresholdBytes <= 0)
+  ) {
+    errors.push("thresholdBytes must be a finite positive number.");
+  }
+
+  if (
+    params.growthThresholdBytes !== undefined &&
+    params.growthThresholdBytes !== null &&
+    (!Number.isFinite(params.growthThresholdBytes) ||
+      params.growthThresholdBytes <= 0)
+  ) {
+    errors.push("growthThresholdBytes must be a finite positive number.");
+  }
+
+  if (
+    params.checkIntervalMinutes !== undefined &&
+    (!Number.isFinite(params.checkIntervalMinutes) ||
+      params.checkIntervalMinutes < 5 ||
+      params.checkIntervalMinutes > 1440)
+  ) {
+    errors.push("checkIntervalMinutes must be between 5 and 1440.");
+  }
+
+  if (
+    params.maxMeasurementAgeMinutes !== undefined &&
+    (!Number.isFinite(params.maxMeasurementAgeMinutes) ||
+      params.maxMeasurementAgeMinutes < 1 ||
+      params.maxMeasurementAgeMinutes > 1440)
+  ) {
+    errors.push("maxMeasurementAgeMinutes must be between 1 and 1440.");
+  }
+
+  if (params.action === "auto-cache-cleanup") {
+    if (params.category !== "cache-storage") {
+      errors.push(
+        "Automatic cleanup is strictly restricted to Cache Storage — never OPFS, IndexedDB, Local Storage, or Session Storage.",
+      );
+    }
+    if (!params.autoCleanupOptIn) {
+      errors.push(
+        "Automatic Cache Storage cleanup requires explicit user opt-in.",
+      );
+    }
+    if (normalizedOriginPattern === "*") {
+      errors.push(
+        "Automatic Cache Storage cleanup requires an exact authorized origin; wildcard '*' is forbidden.",
+      );
+    }
+  }
+
+  if (errors.length > 0) {
+    return { valid: false, errors };
+  }
+  return {
+    valid: true,
+    errors: [],
+    ...(normalizedOriginPattern ? { normalizedOriginPattern } : {}),
+  };
+}
+
+/**
+ * Create a validated StorageRule. Throws a structured StorageError if originPattern
+ * or rule parameters are invalid (never silently turns bad origins into "*").
+ */
 export function createDefaultRule(params: {
   name: string;
   originPattern: string;
@@ -21,27 +140,49 @@ export function createDefaultRule(params: {
   checkIntervalMinutes?: number;
   maxMeasurementAgeMinutes?: number;
 }): StorageRule {
-  // Enforce hard policy: auto-cache-cleanup is strictly limited to cache-storage
-  // and requires explicit autoCleanupOptIn=true.
+  const requestedAction = params.action ?? "notify";
   const safeAction: StorageRule["action"] =
-    params.action === "auto-cache-cleanup" &&
+    requestedAction === "auto-cache-cleanup" &&
     params.category === "cache-storage" &&
-    params.autoCleanupOptIn === true
+    params.autoCleanupOptIn === true &&
+    params.originPattern.trim() !== "*"
       ? "auto-cache-cleanup"
-      : params.action === "prepare-plan"
+      : requestedAction === "prepare-plan"
         ? "prepare-plan"
         : "notify";
 
-  const canonicalPattern =
-    params.originPattern === "*"
-      ? "*"
-      : (canonicalOrigin(params.originPattern) ?? "*");
+  const validation = validateStorageRuleInput({
+    name: params.name,
+    originPattern: params.originPattern,
+    category: params.category,
+    thresholdBytes: params.thresholdBytes,
+    ...(params.growthThresholdBytes !== undefined
+      ? { growthThresholdBytes: params.growthThresholdBytes }
+      : {}),
+    action: safeAction,
+    autoCleanupOptIn:
+      safeAction === "auto-cache-cleanup" && Boolean(params.autoCleanupOptIn),
+    ...(params.checkIntervalMinutes !== undefined
+      ? { checkIntervalMinutes: params.checkIntervalMinutes }
+      : {}),
+    ...(params.maxMeasurementAgeMinutes !== undefined
+      ? { maxMeasurementAgeMinutes: params.maxMeasurementAgeMinutes }
+      : {}),
+  });
+
+  if (!validation.valid || !validation.normalizedOriginPattern) {
+    throw {
+      code: "INVALID_ORIGIN",
+      message: validation.errors.join(" "),
+      recoverable: true,
+    } satisfies StorageError;
+  }
 
   return {
     id: `rule-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     name: params.name.trim() || "Storage Threshold Rule",
     enabled: true,
-    originPattern: canonicalPattern,
+    originPattern: validation.normalizedOriginPattern,
     category: params.category,
     thresholdBytes: params.thresholdBytes,
     growthThresholdBytes: params.growthThresholdBytes ?? null,
@@ -60,17 +201,51 @@ export function createDefaultRule(params: {
     createdAt: Date.now(),
     lastEvaluatedAt: null,
     lastTriggeredAt: null,
+    lastDedupeByOrigin: {},
   };
 }
 
-/** Validate that a rule never permits automatic deletion of user data stores. */
+/** Validate that a rule permits automatic Cache Storage cleanup strictly on an exact origin. */
 export function isRuleSafeForAutoCleanup(rule: StorageRule): boolean {
   return (
     rule.action === "auto-cache-cleanup" &&
     rule.autoCleanupOptIn === true &&
     rule.category === "cache-storage" &&
-    rule.excludeProtected === true
+    rule.excludeProtected === true &&
+    rule.originPattern !== "*" &&
+    canonicalOrigin(rule.originPattern) !== null
   );
+}
+
+/** Check whether a rule is due for scheduled evaluation based on its checkIntervalMinutes. */
+export function isRuleDueForEvaluation(
+  rule: StorageRule,
+  now = Date.now(),
+  force = false,
+): boolean {
+  if (!rule.enabled) return false;
+  if (force || rule.lastEvaluatedAt === null) return true;
+  return now - rule.lastEvaluatedAt >= rule.checkIntervalMinutes * 60_000;
+}
+
+/** Merge a deduplication key into the bounded per-origin map. */
+export function recordOriginDedupeKey(
+  existing: Readonly<Record<string, string>> | undefined,
+  origin: string,
+  dedupeKey: string,
+): Record<string, string> {
+  const next: Record<string, string> = { ...(existing ?? {}) };
+  next[origin] = dedupeKey;
+  const keys = Object.keys(next);
+  if (keys.length > MAX_DEDUPE_ORIGINS_PER_RULE) {
+    for (const oldKey of keys.slice(
+      0,
+      keys.length - MAX_DEDUPE_ORIGINS_PER_RULE,
+    )) {
+      delete next[oldKey];
+    }
+  }
+  return next;
 }
 
 function getCategoryBytes(
@@ -87,7 +262,8 @@ function getCategoryBytes(
 export interface RuleEvaluationContext {
   records: readonly OriginScanRecord[];
   protectedOrigins: readonly string[];
-  previousBytesByOrigin?: ReadonlyMap<string, number>;
+  /** Previous observed bytes keyed by `${origin}|${category}` (falls back to `${origin}` for total). */
+  previousBytesByScope?: ReadonlyMap<string, number>;
   now?: number;
 }
 
@@ -102,16 +278,33 @@ export interface RuleEvaluationDecision {
 
 /**
  * Pure deterministic rule evaluator.
+ * - Rejects malformed origin patterns rather than matching wildly.
  * - Always excludes protected origins.
  * - Skips stale or unavailable measurements (never coerces unknown to zero).
- * - Deduplicates repeated alerts for the same rule/origin/observation timestamp.
- * - Blocks unsafe auto-cleanup scopes (OPFS, IndexedDB, Local/Session Storage, SQLite).
+ * - Deduplicates independently per (rule, origin, measurementTimestamp).
+ * - Uses category-specific previous measurements for growth thresholds.
+ * - Blocks unsafe auto-cleanup scopes (OPFS, IndexedDB, Web Storage, wildcard).
  */
 export function evaluateStorageRule(
   rule: StorageRule,
   ctx: RuleEvaluationContext,
 ): RuleEvaluationDecision[] {
   if (!rule.enabled) return [];
+  if (
+    rule.originPattern !== "*" &&
+    canonicalOrigin(rule.originPattern) === null
+  ) {
+    return [
+      {
+        rule,
+        origin: rule.originPattern,
+        outcome: "blocked-unsafe",
+        measuredBytes: null,
+        details: "Rule has an invalid originPattern and was blocked.",
+      },
+    ];
+  }
+
   const now = ctx.now ?? Date.now();
   const decisions: RuleEvaluationDecision[] = [];
 
@@ -166,7 +359,12 @@ export function evaluateStorageRule(
       continue;
     }
 
-    const prevBytes = ctx.previousBytesByOrigin?.get(record.origin);
+    const scopeKey = `${record.origin}|${rule.category}`;
+    const prevBytes =
+      ctx.previousBytesByScope?.get(scopeKey) ??
+      (rule.category === "total"
+        ? ctx.previousBytesByScope?.get(record.origin)
+        : undefined);
     const growthBytes =
       prevBytes !== undefined ? measuredBytes - prevBytes : null;
 
@@ -181,15 +379,18 @@ export function evaluateStorageRule(
       continue;
     }
 
-    const dedupeKey = `${rule.id}:${record.origin}:${measurement.observedAt}`;
-    if (rule.lastDedupeKey === dedupeKey) {
+    const dedupeKey = `${rule.id}:${record.origin}:${rule.category}:${measurement.observedAt}`;
+    const prevOriginDedupe =
+      rule.lastDedupeByOrigin?.[record.origin] ?? rule.lastDedupeKey;
+    if (prevOriginDedupe === dedupeKey) {
       decisions.push({
         rule,
         origin: record.origin,
         outcome: "skipped-deduplicated",
         measuredBytes,
         dedupeKey,
-        details: "Alert already triggered for this measurement snapshot.",
+        details:
+          "Alert already triggered for this origin and measurement snapshot.",
       });
       continue;
     }
@@ -203,7 +404,7 @@ export function evaluateStorageRule(
           measuredBytes,
           dedupeKey,
           details:
-            "Automatic cleanup is restricted strictly to explicitly opted-in Cache Storage scopes.",
+            "Automatic cleanup is restricted strictly to explicitly opted-in Cache Storage on an exact authorized origin.",
         });
         continue;
       }
@@ -226,7 +427,7 @@ export function evaluateStorageRule(
       dedupeKey,
       details: thresholdExceeded
         ? `Usage (${measuredBytes} B) exceeded rule threshold (${rule.thresholdBytes} B).`
-        : `Growth (${growthBytes} B) exceeded rule threshold (${rule.growthThresholdBytes} B).`,
+        : `Category growth (${growthBytes} B) exceeded rule threshold (${rule.growthThresholdBytes} B).`,
     });
   }
 

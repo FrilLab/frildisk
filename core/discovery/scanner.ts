@@ -6,7 +6,7 @@ import {
 } from "../measurement/normalize";
 import type { FrilDiskStore } from "../persistence/db";
 import { loadSettings } from "../persistence/settings";
-import { pageMeasureStorage } from "../storage/adapters/page-bridge";
+import { pageMeasureStorage } from "../storage/adapters/measure";
 import {
   canonicalOrigin,
   isInspectableUrl,
