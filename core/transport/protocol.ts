@@ -183,6 +183,7 @@ export type FrilDiskRequest =
       tabId: number;
       origin: string;
       area: "local" | "session";
+      revealSensitive?: boolean;
     }
   | {
       type: "INSPECT_WEB_STORAGE_SET";
@@ -218,22 +219,23 @@ export type FrilDiskRequest =
       origin: string;
       kinds: CleanableStorageKind[];
       selectedPaths?: string[];
+      includeSensitive?: boolean;
+      requestId?: string;
     }
   | { type: "DELETE_SNAPSHOT"; snapshotId: string }
   | {
-      type: "PLAN_RESTORE";
+      type: "PREPARE_RESTORE_PLAN";
       tabId: number;
       origin: string;
       manifest: SnapshotManifest;
       conflictPolicy: RestoreConflictPolicy;
+      payloads: Record<string, string>;
     }
   | {
-      type: "EXECUTE_RESTORE";
-      tabId: number;
-      origin: string;
-      plan: RestorePlan;
-      payloads: Record<string, string>;
-      confirmed: boolean;
+      type: "EXECUTE_RESTORE_PLAN";
+      planId: string;
+      userConfirmed: boolean;
+      overwriteRiskAcknowledged: boolean;
     }
   | { type: "LIST_RULES" }
   | { type: "SAVE_RULE"; rule: StorageRule }
@@ -363,8 +365,8 @@ export type ResponseTypeMap = {
   CREATE_METADATA_SNAPSHOT: SnapshotManifest;
   EXPORT_FULL_SNAPSHOT_DATA: FullSnapshotExportBundle;
   DELETE_SNAPSHOT: { deleted: true };
-  PLAN_RESTORE: RestorePlan;
-  EXECUTE_RESTORE: RestoreResult;
+  PREPARE_RESTORE_PLAN: RestorePlan;
+  EXECUTE_RESTORE_PLAN: RestoreResult;
   LIST_RULES: StorageRule[];
   SAVE_RULE: StorageRule;
   DELETE_RULE: { deleted: true };
