@@ -10,8 +10,8 @@ export default defineConfig({
     description: "__MSG_extDescription__",
     default_locale: "en",
     // Numeric MV3 version stays below 2.0.0 so a future production CWS upload of 2.0.0 is strictly increasing.
-    version: "1.99.2",
-    version_name: "2.0.0-rc.2",
+    version: "1.99.3",
+    version_name: "2.0.0-rc.3",
     icons: {
       16: "icons/icon-16.png",
       32: "icons/icon-32.png",

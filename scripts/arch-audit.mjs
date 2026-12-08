@@ -28,7 +28,9 @@ for (const r of ROOTS) {
 }
 
 const warnings = [];
+const over800Errors = [];
 const layerViolations = [];
+const securityViolations = [];
 const graph = new Map();
 
 for (const absPath of files) {
@@ -38,10 +40,33 @@ for (const absPath of files) {
 
   if (!ALLOW_LARGE.has(rel)) {
     if (lines > 800) {
-      warnings.push(`[OVER-800] ${rel}: ${lines} lines`);
+      over800Errors.push(`[OVER-800] ${rel}: ${lines} lines`);
     } else if (lines > 500) {
       warnings.push(`[OVER-500] ${rel}: ${lines} lines`);
     }
+  }
+
+  // Strip comments before static security pattern matching
+  const codeOnly = content
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+  if (/\bdangerouslySetInnerHTML\b/.test(codeOnly)) {
+    securityViolations.push(`${rel}: forbidden dangerouslySetInnerHTML usage`);
+  }
+  if (/\bnew\s+Function\s*\(/.test(codeOnly) || /\beval\s*\(/.test(codeOnly)) {
+    securityViolations.push(`${rel}: forbidden dynamic code execution (eval / new Function)`);
+  }
+  if (/wasm-unsafe-eval/.test(codeOnly)) {
+    securityViolations.push(`${rel}: forbidden wasm-unsafe-eval reference`);
+  }
+  if (
+    (rel === "background/services/snapshot-exporter.ts" ||
+      rel === "background/handlers/snapshots.ts") &&
+    /\bpageIdbReadRecords\b/.test(content)
+  ) {
+    securityViolations.push(
+      `${rel}: snapshot export MUST use lossless pageIdbExportRecordsBatch, never preview pageIdbReadRecords`,
+    );
   }
 
   const imports = [];
@@ -69,7 +94,6 @@ for (const absPath of files) {
     }
     if (targetRel) {
       imports.push(targetRel);
-      // Enforce unidirectional layer rules: core/ must never import ui/, background/, or entrypoints/
       if (
         rel.startsWith("core/") &&
         (targetRel.startsWith("ui/") ||
@@ -77,6 +101,13 @@ for (const absPath of files) {
           targetRel.startsWith("entrypoints/"))
       ) {
         layerViolations.push(`${rel} -> ${targetRel} (core must not depend on upper layers)`);
+      }
+      if (
+        rel.startsWith("ui/") &&
+        (targetRel.startsWith("background/") ||
+          targetRel.startsWith("entrypoints/"))
+      ) {
+        layerViolations.push(`${rel} -> ${targetRel} (ui must not depend on background/entrypoints)`);
       }
       if (
         rel.startsWith("background/") &&
@@ -117,10 +148,18 @@ for (const node of graph.keys()) {
 
 console.log(`Architecture audit scanned ${files.length} source files.`);
 if (warnings.length > 0) {
-  console.log("\nFile size review warnings:");
+  console.log("\nFile size review warnings (500-800 lines):");
   for (const w of warnings) console.log(`  - ${w}`);
 } else {
   console.log("File size review: PASS (no unexempted files > 500 lines)");
+}
+
+if (over800Errors.length > 0) {
+  console.error("\nUnexempted files exceeding 800-line ceiling:");
+  for (const e of over800Errors) console.error(`  - ${e}`);
+  process.exitCode = 1;
+} else {
+  console.log("File size ceiling (<=800 lines): PASS");
 }
 
 if (layerViolations.length > 0) {
@@ -129,6 +168,14 @@ if (layerViolations.length > 0) {
   process.exitCode = 1;
 } else {
   console.log("Layer dependency direction: PASS");
+}
+
+if (securityViolations.length > 0) {
+  console.error("\nStatic security / serialization invariant violations:");
+  for (const s of securityViolations) console.error(`  - ${s}`);
+  process.exitCode = 1;
+} else {
+  console.log("Static security & backup-codec invariants: PASS");
 }
 
 if (cycles.length > 0) {

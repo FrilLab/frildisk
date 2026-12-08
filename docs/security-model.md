@@ -8,12 +8,13 @@
 2. **Unified Privileged Execution Boundary (`background/services/execution-context.ts`)**
    - All scanning, inspection, export, cleanup, restore, and automation execution shares one `ExecutionContextService` with explicit operation classes: `read-only`, `export`, and `destructive`.
    - Before injection, FrilDisk verifies live tab identity, canonical origin, host permission, incognito scope, partition state, and Protected Origin policy (for destructive classes).
-   - `chrome.scripting.executeScript` binds execution to `target: { tabId, documentIds: [documentId] }` when a `documentId` is available and never falls back to a different document after navigation or same-origin reload.
+   - `chrome.scripting.executeScript` binds execution to `target: { tabId, documentIds: [documentId] }` and **never** falls back to `frameIds: [0]` for destructive operations or document-bound sessions (`requirePinnedDocument: true`).
+   - Inspector mutations bind to the originally inspected document (`RESOLVE_INSPECTOR_CONTEXT` → `pinnedContext`) so same-origin reload between review and confirmation fails closed (`STALE_DOCUMENT`).
    - Only compiled, allowlisted, self-contained TypeScript functions under `core/storage/adapters/` are injected. Every function re-checks `window.location.origin === expectedOrigin`, and every mutating function additionally enforces `window.top === window` (`AMBIGUOUS_PARTITION`).
    - No `eval`, `new Function`, or arbitrary string execution bridge exists anywhere in FrilDisk.
 3. **Protected Origin Core Policy & Operation Lifecycle**
    - Protected origins are enforced in `core/security/guard.ts`, `core/snapshot/restore.ts`, and `ExecutionContextService` — covering cleanup plans, OPFS/IDB/Cache/WebStorage mutations, **all** restore writes (`skip`, `rename`, and `replace`), and storage rules.
-   - Cleanup and restore plans carry unique IDs, TTL expiration (`15 minutes`), single-use consumption (`OperationRegistry`), and per-origin concurrency locks so duplicate clicks, retries, or concurrent requests cannot double-execute.
+   - Cleanup, Restore, Inspector mutations, auto-cache-cleanup rules, and Snapshot Exports share one `StorageMutationCoordinator` (`background/services/mutation-coordinator.ts`) keyed by `${canonicalOrigin}|${partition}` with deterministic release and monotonic rule-revision race detection. Note: extension locks coordinate extension-owned operations only; browser APIs do not allow extensions to block concurrent writes initiated by the web page itself.
    - Tab navigation/reload (`chrome.tabs.onUpdated`), tab closure (`chrome.tabs.onRemoved`), permission removal (`chrome.permissions.onRemoved`), and Protected Origin updates eagerly invalidate staged cleanup and restore plans.
 4. **Trusted Restore Lifecycle (`PREPARE_RESTORE_PLAN` → `EXECUTE_RESTORE_PLAN`)**
    - Restore plans and verified payloads are owned by the background service worker, never trusted from UI-returned plan objects.

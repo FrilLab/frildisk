@@ -2,6 +2,24 @@
 
 All notable changes to FrilDisk are documented in this file.
 
+## 2.0.0-rc.3 (Release Candidate — Lossless Serialization, End-to-End Streaming & Concurrency Hardening)
+
+### P0-1 & P0-2: Lossless IndexedDB Backup & Strict Restore Conflict Policies
+- Separated read-only inspection preview serialization (`core/storage/structured-clone-preview.ts`) from the strict lossless v2 backup codec (`core/storage/structured-clone.ts` + `core/storage/structured-clone-validate.ts` + `core/storage/adapters/indexeddb-backup.ts`).
+- Large IndexedDB binaries (>64 KiB `Blob`, `ArrayBuffer`, `TypedArray`, `DataView`) are exported losslessly in 256 KiB chunks to dedicated binary archive sidecar entries (`indexeddb-blobs/...`) with SHA-256 verification and re-staged in chunks on restore — never truncated to preview stubs.
+- Added exact round-trip preservation for all 11 TypedArray constructors (`Int8Array` through `BigUint64Array` including `Uint8ClampedArray`), `DataView`, `Date`, `RegExp`, nested `Map`/`Set`, cyclic & shared references (`ref`), and user keys colliding with `__frildisk_sc__`; rejected preview/unknown tags and unknown TypedArray constructors fail-closed.
+- Disabled `rename` conflict policy for IndexedDB and Cache Storage in both UI and core (`supportsRenameConflictPolicy` + explicit rejection in `pageIdbMutate` / `pageCachePutEntry`) so `rename` never behaves as `replace`.
+- Added full IndexedDB schema validation (`version`, `keyPath`, `autoIncrement`, `indexes`), inline `keyPath` vs. key verification, payload destination identity checks, and per-mutation restore accounting (`restoredFiles`, `restoredRecords`, `restoredWebStorage`, `restoredCacheEntries`, `unsupportedCount`, `partialStores`).
+
+### P0-3 through P0-7: Shared Mutation Coordinator, End-to-End Streaming, Complete Traversal & Cache Variants
+- Added `StorageMutationCoordinator` (`background/services/mutation-coordinator.ts`) sharing canonical `(origin, partition)` locks across Cleanup, Restore, Inspector mutations, auto-cache-cleanup rules, and Snapshot exports, plus `ruleRevision` tracking to prevent concurrent rule deletion/modification races.
+- Implemented true pull-based end-to-end streaming snapshot export (`START_SNAPSHOT_EXPORT_SESSION` → `NEXT_SNAPSHOT_EXPORT_CHUNK` → `streamZipToSink` + File System Access API sink / bounded Blob fallback), chunked restore staging (`START_RESTORE_STAGING` → `APPEND_RESTORE_CHUNK` → `FINALIZE_RESTORE_PLAN`), and document-bound OPFS read sessions (`START_OPFS_READ_SESSION` → `READ_OPFS_SESSION_CHUNK`).
+- Replaced capped OPFS traversal with `traverseOpfsFiles` returning explicit `OpfsTraversalResult` (`complete`, `nextOffset`, `truncatedReason`, `omittedEntries`), verified beyond 10,000 entries.
+- Enforced mandatory `documentId` pinning (no `frameIds: [0]` fallback) for all destructive operations and document-bound sessions, plus UI-pinned Inspector mutation context (`RESOLVE_INSPECTOR_CONTEXT`) failing closed on same-origin reload.
+- Hardened Cache Storage export/restore (`core/storage/adapters/cache-storage.ts`) to preserve `Request` headers (`Vary` identity) and null-body statuses (`204`/`205`/`304`), and explicitly omit entries with `Vary: *`, Fetch-forbidden `Vary` headers, sensitive headers, or sensitive query parameters by default rather than silently stripping headers.
+- P1 fixes: incognito snapshot persistence isolation, Metadata Snapshot sensitive query-param redaction, 32 MiB SQLite OPFS preflight cap, OPFS duplicate file-consistency recheck, and extended `pnpm audit:arch` (failing on >800 lines, static security checks, and backup-codec separation).
+- Bumped Chrome MV3 manifest numeric version to `1.99.3` (`version_name: "2.0.0-rc.3"`). Verified with **48/48 Vitest tests** (8 suites) and **23/23 real Chromium MV3 E2E checks** (7 unmodified-prod + 16 localhost-harness).
+
 ## 2.0.0-rc.2 (Release Candidate — Security, Data Integrity & Architecture Hardening)
 
 ### P0 Security & Unified Privileged Execution Boundary

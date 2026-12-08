@@ -1,14 +1,14 @@
-# FrilDisk v2.0.0-rc.2 Release & Chrome Web Store Submission Package
+# FrilDisk v2.0.0-rc.3 Release & Chrome Web Store Submission Package
 
-> **Release Status**: `v2.0.0-rc.2` (Hardened Release Candidate). All automated unit, security, architecture, streaming (>1 GiB), build, zip, and real Chromium MV3 E2E suites pass (40 Vitest tests + 20 real Chromium E2E checks). Final production promotion to `v2.0.0` requires completing the manual Chrome QA checklist below and configuring the repository Merge Queue ruleset for CodeQL (issue #3).
+> **Release Status**: `v2.0.0-rc.3` (Hardened Release Candidate). All automated unit, security, architecture, lossless serialization, streaming, build, zip, and real Chromium MV3 E2E suites pass (48 Vitest tests + 23 real Chromium E2E checks). Final production promotion to `v2.0.0` requires completing the manual Chrome QA checklist below and configuring the repository Merge Queue ruleset for CodeQL (issue #3).
 
 ## Version & Artifact Details
 
-- `package.json` version: `2.0.0-rc.2`
-- Chrome MV3 `manifest.json`: `"version": "1.99.2"`, `"version_name": "2.0.0-rc.2"`
-  - Uses numeric version `1.99.2` so future final production `2.0.0` Chrome Web Store submission is strictly increasing per Chrome Web Store version monotonicity rules.
-- Production ZIP: `.output/frildisk-2.0.0-rc.2-chrome.zip` (198.35 kB zipped / 656.44 kB unpacked, 27 files; also uploaded by GitHub Actions CI `verify` job as artifact `frildisk-chrome-mv3-zip`).
-- SHA-256 checksum (`.output/frildisk-2.0.0-rc.2-chrome.zip`): `fc95e3ff420cfd9e817f9c6c507cbd80c736a676d6121dea35b192688453a7e1`
+- `package.json` version: `2.0.0-rc.3`
+- Chrome MV3 `manifest.json`: `"version": "1.99.3"`, `"version_name": "2.0.0-rc.3"`
+  - Uses numeric version `1.99.3` so future final production `2.0.0` Chrome Web Store submission is strictly increasing per Chrome Web Store version monotonicity rules.
+- Production ZIP: `.output/frildisk-2.0.0-rc.3-chrome.zip` (211.40 kB zipped / 706.23 kB unpacked, 27 files; also uploaded by GitHub Actions CI `verify` job as artifact `frildisk-chrome-mv3-zip`).
+- SHA-256 checksum (`.output/frildisk-2.0.0-rc.3-chrome.zip`): `85b6995a0aa755c6db6c24731e32de9ccfc973166d4dbdfea9981ee119f7c01b`
 
 ## Merge Queue CodeQL Root Cause & Maintainer Ruleset Configuration
 
@@ -92,7 +92,7 @@ Captured automatically from the real Chromium extension against `lab/`:
 
 ## Manual Chrome QA Checklist (Required Before Final v2.0.0 Promotion)
 
-- [ ] Load unmodified unpacked `.output/chrome-mv3` or `.output/frildisk-2.0.0-rc.2-chrome.zip` in stable desktop Google Chrome.
+- [ ] Load unmodified unpacked `.output/chrome-mv3` or `.output/frildisk-2.0.0-rc.3-chrome.zip` in stable desktop Google Chrome.
 - [ ] Click toolbar icon on a real web page to verify `activeTab` scan without granting broad host permissions.
 - [ ] Grant and revoke optional host permissions (`http://*/*`, `https://*/*`) in **Settings** and verify passive scanning stops immediately upon revocation.
 - [ ] Grant and revoke optional `notifications` and `alarms` permissions and verify Storage Rules delivery vs. `skipped-permission`.

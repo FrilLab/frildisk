@@ -10,7 +10,7 @@ FrilDisk is a local-first, privacy-focused Chrome extension that helps you disco
 - **Snapshots & Automation**: Metadata JSON snapshots, SHA-256 verified ZIP full snapshots, snapshot diffing, dry-run selective restore, on-demand duplicate detection, and opt-in threshold rules.
 - **Languages**: English, 한국어 ([README.ko.md](README.ko.md)), 日本語 ([README.ja.md](README.ja.md)).
 
-> **Release status**: `v2.0.0-rc.2` (Hardened Release Candidate — pending final manual Chrome Web Store QA and maintainer release approval).
+> **Release status**: `v2.0.0-rc.3` (Hardened Release Candidate — pending final manual Chrome Web Store QA and maintainer release approval).
 
 ## Features
 

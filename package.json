@@ -1,6 +1,6 @@
 {
   "name": "frildisk",
-  "version": "2.0.0-rc.2",
+  "version": "2.0.0-rc.3",
   "packageManager": "pnpm@12.21.0",
   "private": true,
   "license": "MIT",
